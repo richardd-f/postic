@@ -131,7 +131,7 @@ Program akan menampilkan pre-flight check dan daftar alamat penerima, lalu memin
 
 ## Cara Penggunaan (Web UI)
 
-Jalankan perintah berikut untuk membuka antarmuka web lokal di browser:
+Anda cukup **double-click** file [run_app.bat](run_app.bat), atau jalankan perintah berikut untuk membuka antarmuka web lokal di browser:
 
 ```powershell
 python main.py --ui
