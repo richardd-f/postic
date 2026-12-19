@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title UC Mailer - Dynamic Email Automation
+title MailForge - Dynamic Email Automation
 
 cd /d "%~dp0"
 
@@ -38,7 +38,7 @@ if errorlevel 1 goto install_error
 
 :run_app
 echo.
-echo Menjalankan UC Mailer Web UI...
+echo Menjalankan MailForge Web UI...
 echo Biarkan jendela ini terbuka selama aplikasi digunakan.
 echo Tekan Ctrl+C untuk menghentikan server.
 echo.

@@ -227,7 +227,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     host = args.host
     port = args.port
     url = f"http://{host}:{port}"
-    print(f"Membuka Email Automation UI di {url} (tekan Ctrl+C untuk berhenti)")
+    print(f"Membuka MailForge UI di {url} (tekan Ctrl+C untuk berhenti)")
 
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
@@ -239,7 +239,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Dynamic HTML Email Automation Sender (Excel ke Gmail SMTP)."
+        description="MailForge — Dynamic HTML Email Automation Sender (Excel ke Gmail SMTP)."
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
