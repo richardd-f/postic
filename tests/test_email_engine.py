@@ -185,19 +185,121 @@ def test_asset_rewriting_and_inline_cid_and_traversal_block(tmp_path: Path):
     assert "url('/assets/default/images/bg.png')" in web_html
     assert 'src="/assets/default/images/logo.png"' in web_html
 
-    # Inline CID mode
-    cid_html, inline_assets = prepare_html_and_inline_assets(html_src, tmp_path, "")
+    # Inline CID mode (default 'embed' embeds both local files and remote URLs)
+    cid_html, inline_assets = prepare_html_and_inline_assets(
+        html_src,
+        tmp_path,
+        "",
+        image_fetcher=lambda url: (b"\x89PNG\r\n\x1a\next", "image", "png", "ext.png"),
+    )
     assert "cid:img0@local.mailer" in cid_html
     assert "cid:img1@local.mailer" in cid_html
-    assert len(inline_assets) == 2
+    assert "cid:img2@local.mailer" in cid_html
+    assert len(inline_assets) == 3
 
-    # Public base URL mode
+    # Public base URL mode (only applies to local assets in 'url' mode)
     url_html, no_inline = prepare_html_and_inline_assets(
-        html_src, tmp_path, "https://assets.example.com/email"
+        html_src, tmp_path, "https://assets.example.com/email", image_mode="url"
     )
     assert 'src="https://assets.example.com/email/images/logo.png"' in url_html
     assert "url('https://assets.example.com/email/images/bg.png')" in url_html
     assert no_inline == []
+
+
+def test_prepare_html_image_modes_remote_embed_and_url(tmp_path: Path):
+    fetched_urls: list[str] = []
+
+    def fake_fetcher(url: str):
+        fetched_urls.append(url)
+        return (b"\x89PNG\r\n\x1a\nremote", "image", "png", "photo.png")
+
+    html_src = (
+        '<img src="https://cdn.example.com/photo.png?a=1&amp;b=2">'
+        '<div style="background-image: url(\'https://cdn.example.com/photo.png?a=1&amp;b=2\');"></div>'
+    )
+
+    # Embed mode downloads once, unescapes &amp;, and rewrites both occurrences to CID
+    embedded_html, assets = prepare_html_and_inline_assets(
+        html_src, tmp_path, image_mode="embed", image_fetcher=fake_fetcher
+    )
+    assert fetched_urls == ["https://cdn.example.com/photo.png?a=1&b=2"]
+    assert "cid:img0@local.mailer" in embedded_html
+    assert "https://cdn.example.com" not in embedded_html
+    assert len(assets) == 1
+    assert assets[0].maintype == "image"
+    assert assets[0].subtype == "png"
+
+    # URL mode leaves remote URLs untouched and never calls image_fetcher
+    fetched_urls.clear()
+    direct_html, no_assets = prepare_html_and_inline_assets(
+        html_src, tmp_path, image_mode="url", image_fetcher=fake_fetcher
+    )
+    assert fetched_urls == []
+    assert "https://cdn.example.com/photo.png?a=1&amp;b=2" in direct_html
+    assert no_assets == []
+
+
+def test_send_emails_batch_embed_cache_and_failure_marks_failed(tmp_path: Path):
+    xlsx = tmp_path / "r.xlsx"
+    generate_excel_file(
+        ["NAMA", "FOTO"],
+        xlsx,
+        sample_rows=[
+            {"email": "one@example.com", "NAMA": "Satu", "FOTO": "https://img.example.com/shared.jpg"},
+            {"email": "two@example.com", "NAMA": "Dua", "FOTO": "https://img.example.com/shared.jpg"},
+            {"email": "bad@example.com", "NAMA": "Tiga", "FOTO": "https://img.example.com/missing.jpg"},
+        ],
+    )
+    dataset = load_excel_data(xlsx)
+    cfg = SMTPConfig(
+        gmail_user="sender@gmail.com",
+        gmail_app_password="secretapppassword",
+        sender_name="UC Sender",
+        email_subject="Halo {{NAMA}}!",
+        send_delay_seconds=0,
+        image_mode="embed",
+    )
+    calls: list[str] = []
+
+    def fake_fetcher(url: str):
+        calls.append(url)
+        if "missing.jpg" in url:
+            raise RuntimeError("HTTP 404 Not Found")
+        return (b"\xff\xd8\xff\xe0jpeg", "image", "jpeg", "shared.jpg")
+
+    created_servers: list[FakeSMTP] = []
+
+    def _factory(host, port, context=None):
+        srv = FakeSMTP(host, port, context=context)
+        created_servers.append(srv)
+        return srv
+
+    log_path = tmp_path / "send_log.csv"
+    results = send_emails_batch(
+        rows=dataset.rows,
+        template_html='<p>{{NAMA}}</p><img src="{{FOTO}}">',
+        asset_root=tmp_path,
+        config=cfg,
+        log_path=log_path,
+        smtp_factory=_factory,
+        sleep_fn=lambda _: None,
+        image_fetcher=fake_fetcher,
+    )
+
+    # shared.jpg downloaded only once via batch cache, missing.jpg failed row without aborting batch
+    assert calls == [
+        "https://img.example.com/shared.jpg",
+        "https://img.example.com/missing.jpg",
+    ]
+    assert [r.status for r in results] == ["OK", "OK", "FAILED"]
+    assert "missing.jpg" in results[2].error
+    assert "404" in results[2].error
+    assert len(created_servers[0].sent_messages) == 2
+
+    logs = read_send_log(log_path)
+    assert len(logs) == 3
+    bad_log = next(l for l in logs if l["email"] == "bad@example.com")
+    assert bad_log["status"] == "FAILED"
 
 
 def test_render_previews_creates_numbered_files(tmp_path: Path):
@@ -315,6 +417,7 @@ def test_flask_web_ui_endpoints(tmp_path: Path):
         log_path=tmp_path / "send_log.csv",
         smtp_factory=_factory,
         sleep_fn=lambda _: None,
+        image_fetcher=lambda url: (b"\x89PNG\r\n\x1a\nrem", "image", "png", "rem.png"),
     )
     client = flask_app.test_client()
 
@@ -325,6 +428,7 @@ def test_flask_web_ui_endpoints(tmp_path: Path):
 
     cfg = client.get("/api/config").get_json()
     assert cfg["smtp_configured"] is True
+    assert cfg["image_mode"] == "embed"
     assert "gmail_app_password" not in cfg
 
     tpls = client.get("/api/templates").get_json()["templates"]
@@ -411,6 +515,26 @@ def test_flask_web_ui_endpoints(tmp_path: Path):
     assert prev.get_json()["rendered_subject"] == "Hai Rina"
     assert "/assets/default/images/test.png" in prev.get_json()["rendered_html"]
 
+    # Reject invalid image_mode
+    assert (
+        client.post(
+            "/api/send",
+            json={
+                "template_id": "default",
+                "subject": "Hai {{NAMA}}",
+                "image_mode": "invalid",
+                "rows": [
+                    {
+                        "row_number": 2,
+                        "email": "user@example.com",
+                        "values": {"NAMA": "Rina", "TANGGAL": "2026-12-21"},
+                    }
+                ],
+            },
+        ).status_code
+        == 400
+    )
+
     # Send via mocked background job
     send_res = client.post(
         "/api/send",
@@ -418,6 +542,7 @@ def test_flask_web_ui_endpoints(tmp_path: Path):
             "template_id": "default",
             "subject": "Hai {{NAMA}}",
             "delay_seconds": 0,
+            "image_mode": "url",
             "rows": [
                 {
                     "row_number": 2,

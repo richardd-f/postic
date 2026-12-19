@@ -14,6 +14,7 @@ from flask import Flask, Response, jsonify, request, send_file, send_from_direct
 from email_engine import (
     ExcelDataset,
     RecipientRow,
+    VALID_IMAGE_MODES,
     SMTPConfig,
     TemplateInfo,
     delete_template,
@@ -87,6 +88,7 @@ def create_app(
     log_path: Path | None = None,
     smtp_factory: Any = None,
     sleep_fn: Any = None,
+    image_fetcher: Any = None,
 ) -> Flask:
     """Create and configure the Flask application for local use."""
     root = (base_dir or Path(__file__).resolve().parent).resolve()
@@ -140,6 +142,7 @@ def create_app(
                 "email_subject": cfg.email_subject,
                 "send_delay_seconds": cfg.send_delay_seconds,
                 "asset_base_url": cfg.asset_base_url,
+                "image_mode": cfg.image_mode,
                 "has_default_excel": (root / "data.xlsx").is_file(),
             }
         )
@@ -388,6 +391,14 @@ def create_app(
                 cfg.send_delay_seconds = max(0.0, float(data["delay_seconds"]))
             except (TypeError, ValueError):
                 pass
+        if "image_mode" in data and data["image_mode"] is not None:
+            requested_mode = str(data["image_mode"]).strip().lower()
+            if requested_mode not in VALID_IMAGE_MODES:
+                return (
+                    jsonify({"error": "Mode gambar tidak valid (pilih 'embed' atau 'url')."}),
+                    400,
+                )
+            cfg.image_mode = requested_mode
 
         rows: list[RecipientRow] = []
         for idx, item in enumerate(raw_rows, start=1):
@@ -436,6 +447,8 @@ def create_app(
                     kwargs["smtp_factory"] = smtp_factory
                 if sleep_fn is not None:
                     kwargs["sleep_fn"] = sleep_fn
+                if image_fetcher is not None:
+                    kwargs["image_fetcher"] = image_fetcher
                 send_emails_batch(**kwargs)
                 with jobs_lock:
                     jobs[job_id]["status"] = "done"

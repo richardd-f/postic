@@ -75,6 +75,14 @@
               <input id="subjectInput" type="text" class="text-input" placeholder="Contoh: Selamat atas Prestasi {{NAMA}}!">
             </div>
             <div id="placeholderBadges" class="badge-list"></div>
+            <div class="field-group image-mode-group">
+              <span class="field-label">Mode Gambar Saat Kirim</span>
+              <div class="segmented-control" role="group" aria-label="Mode gambar saat kirim">
+                <button id="imgModeEmbedBtn" class="segmented-btn active" type="button" data-image-mode="embed">Embed ke Email (Default)</button>
+                <button id="imgModeUrlBtn" class="segmented-btn" type="button" data-image-mode="url">Gunakan URL Langsung</button>
+              </div>
+              <p id="imageModeHint" class="field-hint">Gambar lokal &amp; URL dari Excel diunduh lalu disematkan langsung ke email (CID). Baris gagal jika URL tidak bisa diunduh.</p>
+            </div>
           </div>
 
           <!-- Excel Drag & Drop -->
@@ -264,6 +272,10 @@
           <div>
             <dt>Jeda / Penerima</dt>
             <dd id="confirmDelay">—</dd>
+          </div>
+          <div>
+            <dt>Mode Gambar</dt>
+            <dd id="confirmImageMode">—</dd>
           </div>
         </dl>
 

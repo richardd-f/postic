@@ -16,6 +16,7 @@
     previewIndex: -1,
     searchQuery: "",
     viewportMode: "desktop",
+    imageMode: "embed",
     uploadTab: "upload",
     selectedTplFile: null,
     pollTimer: null,
@@ -33,6 +34,9 @@
     subjectInput: document.getElementById("subjectInput"),
     placeholderCount: document.getElementById("placeholderCount"),
     placeholderBadges: document.getElementById("placeholderBadges"),
+    imgModeEmbedBtn: document.getElementById("imgModeEmbedBtn"),
+    imgModeUrlBtn: document.getElementById("imgModeUrlBtn"),
+    imageModeHint: document.getElementById("imageModeHint"),
 
     dropzone: document.getElementById("dropzone"),
     excelFileInput: document.getElementById("excelFileInput"),
@@ -87,6 +91,7 @@
     confirmTemplate: document.getElementById("confirmTemplate"),
     confirmSubject: document.getElementById("confirmSubject"),
     confirmDelay: document.getElementById("confirmDelay"),
+    confirmImageMode: document.getElementById("confirmImageMode"),
     confirmCount: document.getElementById("confirmCount"),
     confirmEmailList: document.getElementById("confirmEmailList"),
     confirmWarning: document.getElementById("confirmWarning"),
@@ -212,6 +217,17 @@
     }
     els.delaySummary.textContent = `Jeda ${state.config.send_delay_seconds} detik/email`;
     els.loadDefaultExcelBtn.hidden = !state.config.has_default_excel;
+  }
+
+  function renderImageMode() {
+    const isEmbed = state.imageMode === "embed";
+    els.imgModeEmbedBtn.classList.toggle("active", isEmbed);
+    els.imgModeEmbedBtn.setAttribute("aria-pressed", String(isEmbed));
+    els.imgModeUrlBtn.classList.toggle("active", !isEmbed);
+    els.imgModeUrlBtn.setAttribute("aria-pressed", String(!isEmbed));
+    els.imageModeHint.textContent = isEmbed
+      ? "Gambar lokal & URL dari Excel diunduh lalu disematkan langsung ke email (CID). Baris gagal jika URL tidak bisa diunduh."
+      : "URL gambar dari Excel tetap memakai link eksternal (lebih ringan, bergantung pada server penyedia gambar).";
   }
 
   function renderTemplateSelect() {
@@ -630,6 +646,8 @@
     els.confirmTemplate.textContent = active.name;
     els.confirmSubject.textContent = els.subjectInput.value || "(tanpa subject)";
     els.confirmDelay.textContent = `${state.config.send_delay_seconds} detik`;
+    els.confirmImageMode.textContent =
+      state.imageMode === "embed" ? "Embed ke Email (CID)" : "Gunakan URL Langsung";
     els.confirmCount.textContent = String(selected.length);
 
     els.confirmEmailList.innerHTML = selected
@@ -679,6 +697,7 @@
           template_id: active.id,
           subject: els.subjectInput.value,
           delay_seconds: state.config.send_delay_seconds,
+          image_mode: state.imageMode,
           rows: selected.map((r) => ({
             row_number: r.row_number,
             email: r.email,
@@ -798,6 +817,16 @@
     els.downloadExcelBtn.addEventListener("click", () => {
       const subj = encodeURIComponent(els.subjectInput.value || "");
       window.location.href = `/api/templates/${encodeURIComponent(state.activeTemplateId)}/excel-template?subject=${subj}`;
+    });
+
+    // Image mode toggle
+    els.imgModeEmbedBtn.addEventListener("click", () => {
+      state.imageMode = "embed";
+      renderImageMode();
+    });
+    els.imgModeUrlBtn.addEventListener("click", () => {
+      state.imageMode = "url";
+      renderImageMode();
     });
 
     // Subject changes (debounced)
@@ -991,7 +1020,9 @@
         state.activeTemplateId = state.templates[0].id;
       }
       els.subjectInput.value = cfg.email_subject || "";
+      state.imageMode = cfg.image_mode === "url" ? "url" : "embed";
       renderSmtpStatus();
+      renderImageMode();
       renderTemplateSelect();
       renderPlaceholderBadges();
       updateSendBar();

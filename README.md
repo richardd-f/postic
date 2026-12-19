@@ -21,12 +21,12 @@ Seluruh variabel template bersifat **100% dinamis (zero-hardcode)**: aplikasi me
    - Drag-and-drop file `.xlsx` dengan validasi pre-flight real-time.
    - Live preview Desktop & Mobile per penerima (navigasi Sebelumnya/Berikutnya atau klik baris).
    - Daftar penerima dengan pencarian, centang seleksi, konfirmasi alamat email sebelum kirim, progress pengiriman langsung, dan viewer `send_log.csv`.
-4. **Penanganan Gambar Hibrida**
+4. **Mode Gambar Hibrida (Embed vs URL Langsung)**
    - Saat `--preview` CLI: path relatif `images/...` otomatis diarahkan ke `../images/...` agar tampil benar di browser.
    - Saat Web UI preview: gambar disajikan melalui route lokal `/assets/<template_id>/...`.
-   - Saat `--send`:
-     - Jika `ASSET_BASE_URL` di `.env` diisi, path lokal ditulis ulang ke URL publik tersebut.
-     - Jika `ASSET_BASE_URL` kosong, gambar lokal otomatis disematkan sebagai lampiran inline **MIME CID** (`cid:...`).
+   - Saat `--send` (dapat dipilih di Web UI, `.env`, atau flag `--image-mode`):
+     - **`embed` *(default)***: gambar lokal (`images/...`) **dan** URL gambar dari Excel (`http://` / `https://`) otomatis diunduh (di-cache per batch agar URL sama hanya diunduh sekali) dan disematkan langsung ke email sebagai inline **MIME CID** (`cid:...`). Jika URL gagal diunduh / bukan file gambar / melebihi 10 MB, baris tersebut langsung ditandai **`FAILED`**.
+     - **`url`**: URL gambar eksternal dari Excel tetap memakai link eksternal. Untuk gambar lokal `images/...`, dipakai `ASSET_BASE_URL` jika diisi di `.env`, atau fallback CID embed jika kosong.
 
 ---
 
@@ -74,6 +74,7 @@ GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx
 SENDER_NAME=Student Affairs Universitas Ciputra
 EMAIL_SUBJECT=Selamat atas Prestasi {{WINNER_NAME}}!
 SEND_DELAY_SECONDS=2.5
+IMAGE_MODE=embed
 ASSET_BASE_URL=
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=465
@@ -126,6 +127,7 @@ Program akan menampilkan pre-flight check dan daftar alamat penerima, lalu memin
 - `--output-dir folder_preview`
 - `--log-file path/ke/send_log.csv`
 - `--env-file path/ke/.env`
+- `--image-mode embed|url` (default `embed`)
 
 ---
 

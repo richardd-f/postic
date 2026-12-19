@@ -26,7 +26,8 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from pathlib import Path
 from typing import BinaryIO, Callable
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
+from urllib.request import Request, urlopen
 
 from dotenv import dotenv_values
 from openpyxl import Workbook, load_workbook
@@ -43,10 +44,30 @@ LOCAL_BG_URL_RE = re.compile(
     r"""(\burl\(\s*)(["']?)(?!https?://|cid:|data:|//)([^'")]+)(\2\s*\))""",
     re.IGNORECASE,
 )
+REMOTE_SRC_RE = re.compile(
+    r"""(\bsrc\s*=\s*)(["'])(https?://[^"']+)(\2)""",
+    re.IGNORECASE,
+)
+REMOTE_BG_URL_RE = re.compile(
+    r"""(\burl\(\s*)(["']?)(https?://[^'")]+)(\2\s*\))""",
+    re.IGNORECASE,
+)
 NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
+VALID_IMAGE_MODES = {"embed", "url"}
+MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024
+
 LOG_HEADERS = ["timestamp", "email", "subject", "status", "error"]
+
+
+@dataclass
+class InlineAsset:
+    cid: str
+    data: bytes
+    maintype: str
+    subtype: str
+    filename: str
 
 
 @dataclass
@@ -57,6 +78,7 @@ class SMTPConfig:
     email_subject: str = ""
     send_delay_seconds: float = 2.5
     asset_base_url: str = ""
+    image_mode: str = "embed"
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 465
 
@@ -158,6 +180,9 @@ def load_smtp_config(env_path: Path | None = None) -> SMTPConfig:
     except ValueError:
         port = 465
 
+    raw_image_mode = get("IMAGE_MODE", "embed").lower()
+    image_mode = raw_image_mode if raw_image_mode in VALID_IMAGE_MODES else "embed"
+
     return SMTPConfig(
         gmail_user=get("GMAIL_USER"),
         gmail_app_password=get("GMAIL_APP_PASSWORD").replace(" ", ""),
@@ -165,6 +190,7 @@ def load_smtp_config(env_path: Path | None = None) -> SMTPConfig:
         email_subject=get("EMAIL_SUBJECT"),
         send_delay_seconds=delay,
         asset_base_url=get("ASSET_BASE_URL").rstrip("/"),
+        image_mode=image_mode,
         smtp_host=get("SMTP_HOST", "smtp.gmail.com") or "smtp.gmail.com",
         smtp_port=port,
     )
@@ -524,45 +550,145 @@ def rewrite_asset_paths_for_web(
     return updated
 
 
+def fetch_remote_image(
+    url: str,
+    timeout: float = 15.0,
+    max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
+) -> tuple[bytes, str, str, str]:
+    """Download a remote image URL and validate that it is an ``image/*`` payload."""
+    req = Request(url, headers={"User-Agent": "UCMailer/1.0"})
+    with urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            raise ValueError(f"Ukuran gambar melebihi batas {limit_mb} MB: {url}")
+
+        raw_ct = resp.headers.get("Content-Type", "")
+        content_type = raw_ct.split(";", 1)[0].strip().lower()
+
+    url_path = unquote(urlparse(url).path)
+    guessed_name = Path(url_path).name
+
+    if not content_type or content_type == "application/octet-stream":
+        guessed_type, _ = mimetypes.guess_type(guessed_name)
+        if guessed_type:
+            content_type = guessed_type.lower()
+
+    if not content_type.startswith("image/") or "/" not in content_type:
+        raise ValueError(
+            f"URL bukan file gambar (Content-Type: {content_type or 'tidak diketahui'}): {url}"
+        )
+
+    maintype, subtype = content_type.split("/", 1)
+    if subtype == "jpg":
+        subtype = "jpeg"
+    filename = guessed_name if (guessed_name and "." in guessed_name) else f"image.{subtype}"
+    return data, maintype, subtype, filename
+
+
 def prepare_html_and_inline_assets(
     html_content: str,
     asset_root: Path,
     asset_base_url: str = "",
-) -> tuple[str, list[tuple[str, Path]]]:
-    """Prepare HTML for SMTP delivery using either public ``ASSET_BASE_URL`` or inline CIDs."""
+    image_mode: str = "embed",
+    remote_cache: dict[str, tuple[bytes, str, str, str]] | None = None,
+    image_fetcher: Callable[[str], tuple[bytes, str, str, str]] | None = None,
+) -> tuple[str, list[InlineAsset]]:
+    """Prepare HTML for SMTP delivery according to ``image_mode`` (``embed`` or ``url``)."""
+    mode = (image_mode or "embed").strip().lower()
+    if mode not in VALID_IMAGE_MODES:
+        raise ValueError(f"Mode gambar tidak valid: '{image_mode}' (pilih 'embed' atau 'url').")
+
     base_url = asset_base_url.strip().rstrip("/")
-    if base_url:
-        rewritten = rewrite_asset_paths_for_web(html_content, asset_root, base_url)
-        return rewritten, []
+    updated = html_content
+    inline_assets: list[InlineAsset] = []
 
-    path_to_cid: dict[Path, str] = {}
-    inline_assets: list[tuple[str, Path]] = []
+    # 1. Handle local relative asset paths
+    if mode == "url" and base_url:
+        updated = rewrite_asset_paths_for_web(updated, asset_root, base_url)
+    else:
+        path_to_cid: dict[Path, str] = {}
 
-    def _to_cid(raw_path: str) -> str | None:
-        resolved = _resolve_local_asset(raw_path, asset_root)
-        if resolved is None:
-            return None
-        file_path, _ = resolved
-        if file_path not in path_to_cid:
-            cid = f"img{len(inline_assets)}@local.mailer"
-            path_to_cid[file_path] = cid
-            inline_assets.append((cid, file_path))
-        return f"cid:{path_to_cid[file_path]}"
+        def _to_local_cid(raw_path: str) -> str | None:
+            resolved = _resolve_local_asset(raw_path, asset_root)
+            if resolved is None:
+                return None
+            file_path, _ = resolved
+            if file_path not in path_to_cid:
+                cid = f"img{len(inline_assets)}@local.mailer"
+                mime_type, _ = mimetypes.guess_type(file_path.name)
+                if mime_type and "/" in mime_type:
+                    maintype, subtype = mime_type.split("/", 1)
+                else:
+                    maintype, subtype = "application", "octet-stream"
+                path_to_cid[file_path] = cid
+                inline_assets.append(
+                    InlineAsset(
+                        cid=cid,
+                        data=file_path.read_bytes(),
+                        maintype=maintype,
+                        subtype=subtype,
+                        filename=file_path.name,
+                    )
+                )
+            return f"cid:{path_to_cid[file_path]}"
 
-    def _replace_src(match: re.Match[str]) -> str:
-        cid_url = _to_cid(match.group(3))
-        if cid_url is None:
-            return match.group(0)
-        return f"{match.group(1)}{match.group(2)}{cid_url}{match.group(4)}"
+        def _replace_local_src(match: re.Match[str]) -> str:
+            cid_url = _to_local_cid(match.group(3))
+            if cid_url is None:
+                return match.group(0)
+            return f"{match.group(1)}{match.group(2)}{cid_url}{match.group(4)}"
 
-    def _replace_url(match: re.Match[str]) -> str:
-        cid_url = _to_cid(match.group(3))
-        if cid_url is None:
-            return match.group(0)
-        return f"{match.group(1)}{match.group(2)}{cid_url}{match.group(4)}"
+        def _replace_local_url(match: re.Match[str]) -> str:
+            cid_url = _to_local_cid(match.group(3))
+            if cid_url is None:
+                return match.group(0)
+            return f"{match.group(1)}{match.group(2)}{cid_url}{match.group(4)}"
 
-    updated = LOCAL_SRC_RE.sub(_replace_src, html_content)
-    updated = LOCAL_BG_URL_RE.sub(_replace_url, updated)
+        updated = LOCAL_SRC_RE.sub(_replace_local_src, updated)
+        updated = LOCAL_BG_URL_RE.sub(_replace_local_url, updated)
+
+    # 2. Handle remote http/https image URLs when mode is 'embed'
+    if mode == "embed":
+        fetcher = image_fetcher or fetch_remote_image
+        cache = remote_cache if remote_cache is not None else {}
+        url_to_cid: dict[str, str] = {}
+
+        def _to_remote_cid(raw_url: str) -> str:
+            clean_url = html.unescape(raw_url.strip())
+            if clean_url not in url_to_cid:
+                if clean_url in cache:
+                    data, maintype, subtype, filename = cache[clean_url]
+                else:
+                    try:
+                        data, maintype, subtype, filename = fetcher(clean_url)
+                    except Exception as exc:
+                        raise ValueError(f"Gagal mengunduh gambar '{clean_url}': {exc}") from exc
+                    cache[clean_url] = (data, maintype, subtype, filename)
+                cid = f"img{len(inline_assets)}@local.mailer"
+                url_to_cid[clean_url] = cid
+                inline_assets.append(
+                    InlineAsset(
+                        cid=cid,
+                        data=data,
+                        maintype=maintype,
+                        subtype=subtype,
+                        filename=filename,
+                    )
+                )
+            return f"cid:{url_to_cid[clean_url]}"
+
+        def _replace_remote_src(match: re.Match[str]) -> str:
+            cid_url = _to_remote_cid(match.group(3))
+            return f"{match.group(1)}{match.group(2)}{cid_url}{match.group(4)}"
+
+        def _replace_remote_url(match: re.Match[str]) -> str:
+            cid_url = _to_remote_cid(match.group(3))
+            return f"{match.group(1)}{match.group(2)}{cid_url}{match.group(4)}"
+
+        updated = REMOTE_SRC_RE.sub(_replace_remote_src, updated)
+        updated = REMOTE_BG_URL_RE.sub(_replace_remote_url, updated)
+
     return updated, inline_assets
 
 
@@ -635,7 +761,7 @@ def build_email_message(
     to_email: str,
     subject: str,
     html_body: str,
-    inline_assets: list[tuple[str, Path]],
+    inline_assets: list[InlineAsset | tuple[str, Path]],
 ) -> EmailMessage:
     """Construct a MIME email with plain-text fallback, HTML body, and inline CID images."""
     msg = EmailMessage()
@@ -656,19 +782,29 @@ def build_email_message(
 
     if inline_assets:
         html_part = msg.get_payload()[1]
-        for cid, file_path in inline_assets:
-            mime_type, _ = mimetypes.guess_type(file_path.name)
-            if mime_type and "/" in mime_type:
-                maintype, subtype = mime_type.split("/", 1)
+        for asset in inline_assets:
+            if isinstance(asset, InlineAsset):
+                html_part.add_related(
+                    asset.data,
+                    maintype=asset.maintype,
+                    subtype=asset.subtype,
+                    cid=f"<{asset.cid}>",
+                    filename=asset.filename,
+                )
             else:
-                maintype, subtype = "application", "octet-stream"
-            html_part.add_related(
-                file_path.read_bytes(),
-                maintype=maintype,
-                subtype=subtype,
-                cid=f"<{cid}>",
-                filename=file_path.name,
-            )
+                cid, file_path = asset
+                mime_type, _ = mimetypes.guess_type(file_path.name)
+                if mime_type and "/" in mime_type:
+                    maintype, subtype = mime_type.split("/", 1)
+                else:
+                    maintype, subtype = "application", "octet-stream"
+                html_part.add_related(
+                    file_path.read_bytes(),
+                    maintype=maintype,
+                    subtype=subtype,
+                    cid=f"<{cid}>",
+                    filename=file_path.name,
+                )
 
     return msg
 
@@ -712,6 +848,7 @@ def send_emails_batch(
     on_progress: Callable[[int, int, SendResult], None] | None = None,
     smtp_factory: Callable[..., smtplib.SMTP_SSL] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    image_fetcher: Callable[[str], tuple[bytes, str, str, str]] | None = None,
 ) -> list[SendResult]:
     """Send personalized HTML emails sequentially over a reused Gmail SMTP SSL session."""
     if not config.gmail_user or not config.gmail_app_password:
@@ -722,6 +859,7 @@ def send_emails_batch(
     factory = smtp_factory or smtplib.SMTP_SSL
     context = ssl.create_default_context()
     results: list[SendResult] = []
+    remote_cache: dict[str, tuple[bytes, str, str, str]] = {}
     total = len(rows)
 
     def _connect() -> smtplib.SMTP_SSL:
@@ -750,6 +888,9 @@ def send_emails_batch(
                     rendered_html,
                     asset_root=asset_root,
                     asset_base_url=config.asset_base_url,
+                    image_mode=config.image_mode,
+                    remote_cache=remote_cache,
+                    image_fetcher=image_fetcher,
                 )
                 msg = build_email_message(config, to_email, subject, prepared_html, inline_assets)
 

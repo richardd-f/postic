@@ -172,18 +172,20 @@ def _cmd_send(args: argparse.Namespace) -> int:
         print("\n[ABORT] Tidak ada penerima dengan alamat email valid.")
         return 1
 
+    if args.image_mode:
+        config.image_mode = args.image_mode
+
     print("\n=== Ringkasan Pengiriman ===")
     print(f"Pengirim : {config.sender_name} <{config.gmail_user}>")
     print(f"Subject  : {config.email_subject or '(default)'}")
     print(f"Delay    : {config.send_delay_seconds} detik per email")
-    print(
-        "Gambar   : "
-        + (
-            f"URL publik ({config.asset_base_url})"
-            if config.asset_base_url
-            else "Inline MIME CID (otomatis dari file lokal)"
-        )
-    )
+    if config.image_mode == "embed":
+        image_desc = "Embed ke email (CID — gambar lokal & URL eksternal diunduh otomatis)"
+    elif config.asset_base_url:
+        image_desc = f"URL langsung (aset lokal via {config.asset_base_url})"
+    else:
+        image_desc = "URL langsung (aset lokal tetap di-embed via CID)"
+    print(f"Gambar   : {image_desc}")
     print(f"Target   : {len(sendable_rows)} penerima")
     for idx, row in enumerate(sendable_rows, start=1):
         print(f"  {idx:02d}. {row.email}")
@@ -273,6 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--yes", action="store_true", help="Lewati konfirmasi interaktif saat --send."
+    )
+    parser.add_argument(
+        "--image-mode",
+        choices=["embed", "url"],
+        default=None,
+        help="Mode gambar saat --send: 'embed' (default, CID) atau 'url' (URL eksternal langsung).",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Host untuk --ui (default 127.0.0.1).")
     parser.add_argument("--port", type=int, default=5000, help="Port untuk --ui (default 5000).")
