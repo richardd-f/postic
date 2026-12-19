@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import html
 import io
+import json
 import mimetypes
 import os
 import posixpath
@@ -25,7 +26,7 @@ from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr
 from pathlib import Path
-from typing import BinaryIO, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
@@ -52,10 +53,19 @@ REMOTE_BG_URL_RE = re.compile(
     r"""(\burl\(\s*)(["']?)(https?://[^'")]+)(\2\s*\))""",
     re.IGNORECASE,
 )
+IMG_SRC_PLACEHOLDER_RE = re.compile(
+    r"""\bsrc\s*=\s*(["'])[^"']*\{\{\s*([A-Za-z0-9_]+)\s*\}\}[^"']*\1""",
+    re.IGNORECASE,
+)
+BG_URL_PLACEHOLDER_RE = re.compile(
+    r"""\burl\(\s*["']?[^'")\s]*\{\{\s*([A-Za-z0-9_]+)\s*\}\}[^'")\s]*["']?\s*\)""",
+    re.IGNORECASE,
+)
 NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 VALID_IMAGE_MODES = {"embed", "url"}
+VALID_STATIC_IMAGE_MODES = {"local", "url"}
 MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024
 
 LOG_HEADERS = ["timestamp", "email", "subject", "status", "error"]
@@ -146,6 +156,14 @@ class SendResult:
 
 
 @dataclass
+class StaticImageInfo:
+    path: str
+    filename: str
+    kind: str  # "img" | "background"
+    default_url: str = ""
+
+
+@dataclass
 class TemplateInfo:
     id: str
     name: str
@@ -153,6 +171,8 @@ class TemplateInfo:
     asset_root: Path
     placeholders: list[str]
     is_default: bool = False
+    image_placeholders: list[str] = field(default_factory=list)
+    static_images: list[StaticImageInfo] = field(default_factory=list)
 
 
 def load_smtp_config(env_path: Path | None = None) -> SMTPConfig:
@@ -692,6 +712,296 @@ def prepare_html_and_inline_assets(
     return updated, inline_assets
 
 
+def extract_image_placeholders(template_html: str) -> list[str]:
+    """Extract unique ``{{VAR}}`` placeholders used inside ``src`` or CSS ``url(...)``."""
+    if not template_html:
+        return []
+    hits: list[tuple[int, str]] = []
+    for match in IMG_SRC_PLACEHOLDER_RE.finditer(template_html):
+        hits.append((match.start(), match.group(2).upper()))
+    for match in BG_URL_PLACEHOLDER_RE.finditer(template_html):
+        hits.append((match.start(), match.group(1).upper()))
+    hits.sort(key=lambda item: item[0])
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for _, name in hits:
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def load_template_asset_defaults(asset_root: Path) -> dict[str, str]:
+    """Load optional default URLs for static images from ``template_assets.json``."""
+    meta_path = asset_root / "template_assets.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, str] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+            norm_key = k.strip().replace("\\", "/")
+            result[norm_key] = v.strip()
+    return result
+
+
+def extract_static_images(template_html: str, asset_root: Path) -> list[StaticImageInfo]:
+    """Extract unique non-variable local ``src`` and CSS ``url(...)`` image references."""
+    if not template_html:
+        return []
+    defaults = load_template_asset_defaults(asset_root)
+    hits: list[tuple[int, str, str]] = []
+    for match in LOCAL_SRC_RE.finditer(template_html):
+        raw = match.group(3).strip()
+        if "{{" in raw or "}}" in raw:
+            continue
+        hits.append((match.start(), raw, "img"))
+    for match in LOCAL_BG_URL_RE.finditer(template_html):
+        raw = match.group(3).strip()
+        if "{{" in raw or "}}" in raw:
+            continue
+        hits.append((match.start(), raw, "background"))
+    hits.sort(key=lambda item: item[0])
+
+    seen: set[str] = set()
+    items: list[StaticImageInfo] = []
+    for _, raw, kind in hits:
+        norm = raw.replace("\\", "/")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        resolved = _resolve_local_asset(raw, asset_root)
+        if resolved is None:
+            continue
+        _, rel_posix = resolved
+        default_url = defaults.get(norm) or defaults.get(rel_posix) or ""
+        items.append(
+            StaticImageInfo(
+                path=rel_posix,
+                filename=Path(rel_posix).name,
+                kind=kind,
+                default_url=default_url,
+            )
+        )
+    return items
+
+
+def _lookup_static_setting(
+    raw_path: str,
+    rel_posix: str,
+    static_cfg: dict[str, dict[str, Any]],
+    default_urls: dict[str, str],
+) -> tuple[str, str]:
+    norm = raw_path.strip().replace("\\", "/")
+    entry = static_cfg.get(rel_posix) or static_cfg.get(norm) or {}
+    if not isinstance(entry, dict):
+        entry = {}
+    mode = str(entry.get("mode", "local")).strip().lower()
+    if mode not in VALID_STATIC_IMAGE_MODES:
+        raise ValueError(f"Mode gambar statis tidak valid untuk '{rel_posix}': '{mode}'.")
+    saved_url = str(entry.get("url", "")).strip()
+    default_url = default_urls.get(rel_posix) or default_urls.get(norm) or ""
+    effective_url = saved_url if saved_url else default_url
+    return mode, effective_url
+
+
+def apply_static_images_for_web_preview(
+    template_html: str,
+    asset_root: Path,
+    url_prefix: str,
+    static_image_settings: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Rewrite static images in template HTML for Web UI preview (respecting Direct URL overrides)."""
+    prefix = url_prefix.rstrip("/")
+    static_cfg = static_image_settings or {}
+    default_urls = load_template_asset_defaults(asset_root)
+
+    def _to_preview_url(raw_path: str) -> str | None:
+        if "{{" in raw_path or "}}" in raw_path:
+            return None
+        resolved = _resolve_local_asset(raw_path, asset_root)
+        if resolved is None:
+            return None
+        _, rel_posix = resolved
+        mode, effective_url = _lookup_static_setting(raw_path, rel_posix, static_cfg, default_urls)
+        if mode == "url" and effective_url.startswith(("http://", "https://")):
+            return html.escape(effective_url, quote=True)
+        encoded = "/".join(quote(part) for part in rel_posix.split("/"))
+        return f"{prefix}/{encoded}"
+
+    def _replace_src(match: re.Match[str]) -> str:
+        new_url = _to_preview_url(match.group(3))
+        if new_url is None:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{new_url}{match.group(4)}"
+
+    def _replace_url(match: re.Match[str]) -> str:
+        new_url = _to_preview_url(match.group(3))
+        if new_url is None:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{new_url}{match.group(4)}"
+
+    updated = LOCAL_SRC_RE.sub(_replace_src, template_html)
+    updated = LOCAL_BG_URL_RE.sub(_replace_url, updated)
+    return updated
+
+
+def prepare_email_html_and_assets(
+    template_html: str,
+    values: dict[str, str],
+    asset_root: Path,
+    *,
+    asset_base_url: str = "",
+    default_image_mode: str = "embed",
+    image_modes: dict[str, str] | None = None,
+    static_image_settings: dict[str, dict[str, Any]] | None = None,
+    remote_cache: dict[str, tuple[bytes, str, str, str]] | None = None,
+    image_fetcher: Callable[[str], tuple[bytes, str, str, str]] | None = None,
+) -> tuple[str, list[InlineAsset]]:
+    """Render HTML with independent per-variable and per-static-image delivery modes."""
+    fallback_mode = (default_image_mode or "embed").strip().lower()
+    if fallback_mode not in VALID_IMAGE_MODES:
+        raise ValueError(f"Mode gambar tidak valid: '{default_image_mode}' (pilih 'embed' atau 'url').")
+
+    var_modes: dict[str, str] = {}
+    for k, v in (image_modes or {}).items():
+        norm_k = str(k).strip().upper()
+        norm_v = str(v).strip().lower()
+        if norm_v not in VALID_IMAGE_MODES:
+            raise ValueError(f"Mode gambar tidak valid untuk '{norm_k}': '{v}'.")
+        var_modes[norm_k] = norm_v
+
+    base_url = asset_base_url.strip().rstrip("/")
+    static_cfg = static_image_settings or {}
+    default_urls = load_template_asset_defaults(asset_root)
+    image_vars = set(extract_image_placeholders(template_html))
+
+    inline_assets: list[InlineAsset] = []
+    local_path_to_cid: dict[Path, str] = {}
+    remote_url_to_cid: dict[str, str] = {}
+    cache = remote_cache if remote_cache is not None else {}
+    fetcher = image_fetcher or fetch_remote_image
+
+    def _embed_local_file(file_path: Path) -> str:
+        if file_path not in local_path_to_cid:
+            cid = f"img{len(inline_assets)}@local.mailer"
+            mime_type, _ = mimetypes.guess_type(file_path.name)
+            if mime_type and "/" in mime_type:
+                maintype, subtype = mime_type.split("/", 1)
+            else:
+                maintype, subtype = "application", "octet-stream"
+            local_path_to_cid[file_path] = cid
+            inline_assets.append(
+                InlineAsset(
+                    cid=cid,
+                    data=file_path.read_bytes(),
+                    maintype=maintype,
+                    subtype=subtype,
+                    filename=file_path.name,
+                )
+            )
+        return f"cid:{local_path_to_cid[file_path]}"
+
+    def _embed_remote_url(raw_url: str) -> str:
+        clean_url = html.unescape(raw_url.strip())
+        if clean_url not in remote_url_to_cid:
+            if clean_url in cache:
+                data, maintype, subtype, filename = cache[clean_url]
+            else:
+                try:
+                    data, maintype, subtype, filename = fetcher(clean_url)
+                except Exception as exc:
+                    raise ValueError(f"Gagal mengunduh gambar '{clean_url}': {exc}") from exc
+                cache[clean_url] = (data, maintype, subtype, filename)
+            cid = f"img{len(inline_assets)}@local.mailer"
+            remote_url_to_cid[clean_url] = cid
+            inline_assets.append(
+                InlineAsset(
+                    cid=cid,
+                    data=data,
+                    maintype=maintype,
+                    subtype=subtype,
+                    filename=filename,
+                )
+            )
+        return f"cid:{remote_url_to_cid[clean_url]}"
+
+    # Phase 1: Resolve static images in template_html before substituting placeholders
+    def _resolve_static(raw_path: str) -> str | None:
+        if "{{" in raw_path or "}}" in raw_path:
+            return None
+        resolved = _resolve_local_asset(raw_path, asset_root)
+        if resolved is None:
+            return None
+        file_path, rel_posix = resolved
+        s_mode, s_url = _lookup_static_setting(raw_path, rel_posix, static_cfg, default_urls)
+        if s_mode == "url" and s_url.startswith(("http://", "https://")):
+            return html.escape(s_url, quote=True)
+        if s_mode == "url" and base_url:
+            encoded = "/".join(quote(part) for part in rel_posix.split("/"))
+            return f"{base_url}/{encoded}"
+        return _embed_local_file(file_path)
+
+    def _replace_static_src(match: re.Match[str]) -> str:
+        replacement = _resolve_static(match.group(3))
+        if replacement is None:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{replacement}{match.group(4)}"
+
+    def _replace_static_url(match: re.Match[str]) -> str:
+        replacement = _resolve_static(match.group(3))
+        if replacement is None:
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{replacement}{match.group(4)}"
+
+    updated = LOCAL_SRC_RE.sub(_replace_static_src, template_html)
+    updated = LOCAL_BG_URL_RE.sub(_replace_static_url, updated)
+
+    # Phase 2: Substitute placeholders with per-variable image delivery mode
+    upper_values = {str(k).strip().upper(): "" if v is None else str(v) for k, v in values.items()}
+
+    def _replace_placeholder(match: re.Match[str]) -> str:
+        key = match.group(1).upper()
+        if key not in upper_values:
+            return match.group(0)
+        val = upper_values[key]
+        if key not in image_vars or not val.strip():
+            return html.escape(val, quote=True)
+
+        stripped = val.strip()
+        v_mode = var_modes.get(key, fallback_mode)
+        is_remote = stripped.lower().startswith(("http://", "https://"))
+
+        if v_mode == "embed":
+            if is_remote:
+                return _embed_remote_url(stripped)
+            resolved = _resolve_local_asset(stripped, asset_root)
+            if resolved is not None:
+                return _embed_local_file(resolved[0])
+            return html.escape(val, quote=True)
+
+        # v_mode == "url"
+        if is_remote:
+            return html.escape(stripped, quote=True)
+        resolved = _resolve_local_asset(stripped, asset_root)
+        if resolved is not None:
+            file_path, rel_posix = resolved
+            if base_url:
+                encoded = "/".join(quote(part) for part in rel_posix.split("/"))
+                return f"{base_url}/{encoded}"
+            return _embed_local_file(file_path)
+        return html.escape(val, quote=True)
+
+    updated = PLACEHOLDER_RE.sub(_replace_placeholder, updated)
+    return updated, inline_assets
+
+
 def _slugify(text: str, max_len: int = 40) -> str:
     normalized = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     slug = NON_SLUG_RE.sub("_", normalized.lower()).strip("_")
@@ -849,6 +1159,8 @@ def send_emails_batch(
     smtp_factory: Callable[..., smtplib.SMTP_SSL] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     image_fetcher: Callable[[str], tuple[bytes, str, str, str]] | None = None,
+    image_modes: dict[str, str] | None = None,
+    static_image_settings: dict[str, dict[str, Any]] | None = None,
 ) -> list[SendResult]:
     """Send personalized HTML emails sequentially over a reused Gmail SMTP SSL session."""
     if not config.gmail_user or not config.gmail_app_password:
@@ -883,12 +1195,14 @@ def send_emails_batch(
                 if not EMAIL_RE.match(to_email):
                     raise ValueError(f"Format email tidak valid: '{to_email}'")
 
-                rendered_html = render_template_string(template_html, row.values, escape_html=True)
-                prepared_html, inline_assets = prepare_html_and_inline_assets(
-                    rendered_html,
+                prepared_html, inline_assets = prepare_email_html_and_assets(
+                    template_html,
+                    row.values,
                     asset_root=asset_root,
                     asset_base_url=config.asset_base_url,
-                    image_mode=config.image_mode,
+                    default_image_mode=config.image_mode,
+                    image_modes=image_modes,
+                    static_image_settings=static_image_settings,
                     remote_cache=remote_cache,
                     image_fetcher=image_fetcher,
                 )
@@ -964,6 +1278,8 @@ def list_templates(base_dir: Path) -> list[TemplateInfo]:
                 asset_root=base_dir,
                 placeholders=extract_placeholders(content),
                 is_default=True,
+                image_placeholders=extract_image_placeholders(content),
+                static_images=extract_static_images(content, base_dir),
             )
         )
 
@@ -990,6 +1306,8 @@ def list_templates(base_dir: Path) -> list[TemplateInfo]:
                     asset_root=entry,
                     placeholders=extract_placeholders(content),
                     is_default=False,
+                    image_placeholders=extract_image_placeholders(content),
+                    static_images=extract_static_images(content, entry),
                 )
             )
     return items
@@ -1009,6 +1327,8 @@ def get_template(base_dir: Path, template_id: str) -> TemplateInfo:
             asset_root=base_dir,
             placeholders=extract_placeholders(content),
             is_default=True,
+            image_placeholders=extract_image_placeholders(content),
+            static_images=extract_static_images(content, base_dir),
         )
 
     if not TEMPLATE_ID_RE.match(template_id):
@@ -1039,6 +1359,8 @@ def get_template(base_dir: Path, template_id: str) -> TemplateInfo:
         asset_root=tpl_dir,
         placeholders=extract_placeholders(content),
         is_default=False,
+        image_placeholders=extract_image_placeholders(content),
+        static_images=extract_static_images(content, tpl_dir),
     )
 
 
@@ -1162,3 +1484,58 @@ def delete_template(base_dir: Path, template_id: str) -> None:
         raise ValueError("Template default tidak dapat dihapus.")
     info = get_template(base_dir, template_id)
     shutil.rmtree(info.asset_root)
+
+
+# --- Local User Preferences (auto-saved, non-sensitive UI state) ---
+
+
+def _default_user_preferences() -> dict[str, Any]:
+    return {
+        "active_template_id": "default",
+        "viewport_mode": "desktop",
+        "subjects_by_template": {},
+        "image_modes_by_template": {},
+        "static_images_by_template": {},
+        "last_excel_filename": "",
+        "last_excel_source": "",  # "upload" | "default" | ""
+    }
+
+
+def load_user_preferences(prefs_path: Path) -> dict[str, Any]:
+    """Load saved non-sensitive UI preferences from JSON, falling back to defaults."""
+    base = _default_user_preferences()
+    if not prefs_path.is_file():
+        return base
+    try:
+        raw = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return base
+    if not isinstance(raw, dict):
+        return base
+
+    for key in base:
+        if key in raw and isinstance(raw[key], type(base[key])):
+            base[key] = raw[key]
+    if base["viewport_mode"] not in {"desktop", "mobile"}:
+        base["viewport_mode"] = "desktop"
+    return base
+
+
+def save_user_preferences(prefs_path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """Atomically save merged non-sensitive UI preferences to disk."""
+    current = load_user_preferences(prefs_path)
+    allowed_keys = set(current.keys())
+    for key, val in data.items():
+        if key not in allowed_keys:
+            continue
+        if isinstance(val, type(current[key])):
+            current[key] = val
+
+    if current["viewport_mode"] not in {"desktop", "mobile"}:
+        current["viewport_mode"] = "desktop"
+
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = prefs_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(prefs_path)
+    return current

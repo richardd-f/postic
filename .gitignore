@@ -1,6 +1,8 @@
 .env
 output_preview/
 send_log.csv
+user_preferences.json
+.postic_state/
 __pycache__/
 *.py[cod]
 .venv/

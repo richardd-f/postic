@@ -5,6 +5,15 @@
 
   const state = {
     config: null,
+    preferences: {
+      active_template_id: "default",
+      viewport_mode: "desktop",
+      subjects_by_template: {},
+      image_modes_by_template: {},
+      static_images_by_template: {},
+      last_excel_filename: "",
+      last_excel_source: "",
+    },
     templates: [],
     activeTemplateId: "default",
     excelFilename: "",
@@ -16,10 +25,10 @@
     previewIndex: -1,
     searchQuery: "",
     viewportMode: "desktop",
-    imageMode: "embed",
     uploadTab: "upload",
     selectedTplFile: null,
     pollTimer: null,
+    savePrefsTimer: null,
   };
 
   const els = {
@@ -27,6 +36,9 @@
     deleteTemplateBtn: document.getElementById("deleteTemplateBtn"),
     newTemplateBtn: document.getElementById("newTemplateBtn"),
     downloadExcelBtn: document.getElementById("downloadExcelBtn"),
+    openStaticImagesBtn: document.getElementById("openStaticImagesBtn"),
+    staticImagesBtnLabel: document.getElementById("staticImagesBtnLabel"),
+    quickStaticImagesBtn: document.getElementById("quickStaticImagesBtn"),
     smtpStatusPill: document.getElementById("smtpStatusPill"),
     smtpStatusText: document.getElementById("smtpStatusText"),
     openLogsBtn: document.getElementById("openLogsBtn"),
@@ -34,9 +46,7 @@
     subjectInput: document.getElementById("subjectInput"),
     placeholderCount: document.getElementById("placeholderCount"),
     placeholderBadges: document.getElementById("placeholderBadges"),
-    imgModeEmbedBtn: document.getElementById("imgModeEmbedBtn"),
-    imgModeUrlBtn: document.getElementById("imgModeUrlBtn"),
-    imageModeHint: document.getElementById("imageModeHint"),
+    variableImageModesList: document.getElementById("variableImageModesList"),
 
     dropzone: document.getElementById("dropzone"),
     excelFileInput: document.getElementById("excelFileInput"),
@@ -49,7 +59,6 @@
     recipientSearch: document.getElementById("recipientSearch"),
     recipientThead: document.getElementById("recipientThead"),
     recipientTbody: document.getElementById("recipientTbody"),
-    selectAllCheckbox: document.getElementById("selectAllCheckbox"),
 
     selectedSummary: document.getElementById("selectedSummary"),
     delaySummary: document.getElementById("delaySummary"),
@@ -82,6 +91,11 @@
     templateFormError: document.getElementById("templateFormError"),
     saveTemplateBtn: document.getElementById("saveTemplateBtn"),
 
+    staticImagesModal: document.getElementById("staticImagesModal"),
+    staticImagesList: document.getElementById("staticImagesList"),
+    allStaticLocalBtn: document.getElementById("allStaticLocalBtn"),
+    allStaticUrlBtn: document.getElementById("allStaticUrlBtn"),
+
     sendModal: document.getElementById("sendModal"),
     sendModalTitle: document.getElementById("sendModalTitle"),
     sendModalCloseBtn: document.getElementById("sendModalCloseBtn"),
@@ -92,6 +106,7 @@
     confirmSubject: document.getElementById("confirmSubject"),
     confirmDelay: document.getElementById("confirmDelay"),
     confirmImageMode: document.getElementById("confirmImageMode"),
+    confirmStaticImageMode: document.getElementById("confirmStaticImageMode"),
     confirmCount: document.getElementById("confirmCount"),
     confirmEmailList: document.getElementById("confirmEmailList"),
     confirmWarning: document.getElementById("confirmWarning"),
@@ -158,6 +173,102 @@
     return state.templates.find((t) => t.id === state.activeTemplateId) || state.templates[0] || null;
   }
 
+  function getActiveImageModes() {
+    const tpl = getActiveTemplate();
+    const out = {};
+    if (!tpl) return out;
+    const saved = state.preferences.image_modes_by_template?.[tpl.id] || {};
+    const defaultMode = state.config?.image_mode === "url" ? "url" : "embed";
+    for (const v of tpl.image_placeholders || []) {
+      const mode = saved[v];
+      out[v] = mode === "url" || mode === "embed" ? mode : defaultMode;
+    }
+    return out;
+  }
+
+  function setActiveImageMode(varName, mode) {
+    const tpl = getActiveTemplate();
+    if (!tpl) return;
+    if (!state.preferences.image_modes_by_template) {
+      state.preferences.image_modes_by_template = {};
+    }
+    if (!state.preferences.image_modes_by_template[tpl.id]) {
+      state.preferences.image_modes_by_template[tpl.id] = {};
+    }
+    state.preferences.image_modes_by_template[tpl.id][varName] = mode;
+    renderVariableImageModes();
+    scheduleSavePreferences();
+  }
+
+  function getActiveStaticImageSettings() {
+    const tpl = getActiveTemplate();
+    const out = {};
+    if (!tpl) return out;
+    const saved = state.preferences.static_images_by_template?.[tpl.id] || {};
+    for (const img of tpl.static_images || []) {
+      const entry = saved[img.path] || {};
+      const mode = entry.mode === "url" || entry.mode === "local" ? entry.mode : "local";
+      const url = entry.url !== undefined && entry.url !== "" ? entry.url : (img.default_url || "");
+      out[img.path] = { mode, url };
+    }
+    return out;
+  }
+
+  function setStaticImageSetting(imgPath, patch) {
+    const tpl = getActiveTemplate();
+    if (!tpl) return;
+    if (!state.preferences.static_images_by_template) {
+      state.preferences.static_images_by_template = {};
+    }
+    if (!state.preferences.static_images_by_template[tpl.id]) {
+      state.preferences.static_images_by_template[tpl.id] = {};
+    }
+    const current = getActiveStaticImageSettings()[imgPath] || { mode: "local", url: "" };
+    state.preferences.static_images_by_template[tpl.id][imgPath] = {
+      mode: patch.mode !== undefined ? patch.mode : current.mode,
+      url: patch.url !== undefined ? patch.url : current.url,
+    };
+    scheduleSavePreferences();
+  }
+
+  function scheduleSavePreferences() {
+    clearTimeout(state.savePrefsTimer);
+    state.savePrefsTimer = setTimeout(() => {
+      flushSavePreferences();
+    }, 220);
+  }
+
+  async function flushSavePreferences() {
+    try {
+      const payload = {
+        active_template_id: state.activeTemplateId,
+        viewport_mode: state.viewportMode,
+        subjects_by_template: state.preferences.subjects_by_template || {},
+        image_modes_by_template: state.preferences.image_modes_by_template || {},
+        static_images_by_template: state.preferences.static_images_by_template || {},
+      };
+      const saved = await apiFetch("/api/preferences", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.preferences = saved;
+    } catch {
+      // Non-fatal auto-save failure
+    }
+  }
+
+  function applyViewportMode(mode) {
+    state.viewportMode = mode === "mobile" ? "mobile" : "desktop";
+    const isDesktop = state.viewportMode === "desktop";
+    els.viewDesktopBtn.classList.toggle("active", isDesktop);
+    els.viewMobileBtn.classList.toggle("active", !isDesktop);
+    els.previewScaler.className = isDesktop
+      ? "preview-scaler mode-desktop"
+      : "preview-scaler mode-mobile";
+    updateIframeScale();
+  }
+
   function getDynamicPreviewHeaders() {
     // Pick up to 2 non-email headers dynamically without hardcoding column names
     return state.headers
@@ -175,7 +286,6 @@
     const available = Math.max(320, els.previewStage.clientWidth - 36);
     const scale = Math.min(1, available / 860);
     els.previewScaler.style.transform = `scale(${scale.toFixed(4)})`;
-    // Collapse empty vertical space left behind by CSS transform scaling
     const frameHeight = els.previewFrame.offsetHeight || 920;
     const delta = frameHeight * (1 - scale);
     els.previewScaler.style.marginBottom = delta > 0 ? `-${Math.round(delta)}px` : "";
@@ -219,17 +329,6 @@
     els.loadDefaultExcelBtn.hidden = !state.config.has_default_excel;
   }
 
-  function renderImageMode() {
-    const isEmbed = state.imageMode === "embed";
-    els.imgModeEmbedBtn.classList.toggle("active", isEmbed);
-    els.imgModeEmbedBtn.setAttribute("aria-pressed", String(isEmbed));
-    els.imgModeUrlBtn.classList.toggle("active", !isEmbed);
-    els.imgModeUrlBtn.setAttribute("aria-pressed", String(!isEmbed));
-    els.imageModeHint.textContent = isEmbed
-      ? "Gambar lokal & URL dari Excel diunduh lalu disematkan langsung ke email (CID). Baris gagal jika URL tidak bisa diunduh."
-      : "URL gambar dari Excel tetap memakai link eksternal (lebih ringan, bergantung pada server penyedia gambar).";
-  }
-
   function renderTemplateSelect() {
     els.templateSelect.innerHTML = state.templates
       .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`)
@@ -242,6 +341,113 @@
     }
     const active = getActiveTemplate();
     els.deleteTemplateBtn.hidden = !active || active.is_default;
+    const staticCount = active?.static_images?.length || 0;
+    els.staticImagesBtnLabel.textContent = staticCount > 0 ? `Static Images (${staticCount})` : "Static Images";
+  }
+
+  function renderVariableImageModes() {
+    const tpl = getActiveTemplate();
+    const imgVars = tpl?.image_placeholders || [];
+    if (!imgVars.length) {
+      els.variableImageModesList.innerHTML = `<span class="empty-hint">Tidak ada variabel gambar pada template ini.</span>`;
+      return;
+    }
+    const modes = getActiveImageModes();
+    els.variableImageModesList.innerHTML = imgVars
+      .map((v) => {
+        const mode = modes[v] || "embed";
+        const isEmbed = mode === "embed";
+        return `
+          <div class="var-image-row">
+            <span class="var-image-name" title="{{${escapeHtml(v)}}}">{{${escapeHtml(v)}}}</span>
+            <div class="segmented-compact" role="group" aria-label="Mode gambar untuk ${escapeHtml(v)}">
+              <button type="button" class="segmented-btn var-mode-btn ${isEmbed ? "active" : ""}" data-var="${escapeHtml(v)}" data-mode="embed" aria-pressed="${isEmbed}">Embed</button>
+              <button type="button" class="segmented-btn var-mode-btn ${!isEmbed ? "active" : ""}" data-var="${escapeHtml(v)}" data-mode="url" aria-pressed="${!isEmbed}">URL</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    els.variableImageModesList.querySelectorAll(".var-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setActiveImageMode(btn.dataset.var, btn.dataset.mode);
+      });
+    });
+  }
+
+  function renderStaticImagesModal() {
+    const tpl = getActiveTemplate();
+    const images = tpl?.static_images || [];
+    if (!images.length) {
+      els.staticImagesList.innerHTML = `<span class="empty-hint">Tidak ada gambar statis lokal pada template ini.</span>`;
+      return;
+    }
+    const settings = getActiveStaticImageSettings();
+    els.staticImagesList.innerHTML = images
+      .map((img) => {
+        const s = settings[img.path] || { mode: "local", url: img.default_url || "" };
+        const isLocal = s.mode !== "url";
+        const thumbSrc = `/assets/${encodeURIComponent(tpl.id)}/${img.path.split("/").map(encodeURIComponent).join("/")}`;
+        const missingUrlClass = !isLocal && !s.url.trim() ? "missing-url" : "";
+        return `
+          <div class="static-image-row" data-img-path="${escapeHtml(img.path)}">
+            <img class="static-thumb" src="${thumbSrc}" alt="${escapeHtml(img.filename)}" loading="lazy">
+            <div class="static-meta">
+              <div class="static-title-row">
+                <span class="static-filename" title="${escapeHtml(img.path)}">${escapeHtml(img.filename)}</span>
+                <span class="kind-badge">${img.kind === "background" ? "BG" : "IMG"}</span>
+              </div>
+              <input type="url" class="text-input static-url-input ${missingUrlClass}" data-img-path="${escapeHtml(img.path)}" value="${escapeHtml(s.url)}" placeholder="https://... (opsional untuk Direct URL)">
+            </div>
+            <div class="segmented-compact" role="group" aria-label="Mode gambar statis ${escapeHtml(img.filename)}">
+              <button type="button" class="segmented-btn static-mode-btn ${isLocal ? "active" : ""}" data-img-path="${escapeHtml(img.path)}" data-mode="local" aria-pressed="${isLocal}">Local</button>
+              <button type="button" class="segmented-btn static-mode-btn ${!isLocal ? "active" : ""}" data-img-path="${escapeHtml(img.path)}" data-mode="url" aria-pressed="${!isLocal}">URL</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    let previewTimer = null;
+    els.staticImagesList.querySelectorAll(".static-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const imgPath = btn.dataset.imgPath;
+        const mode = btn.dataset.mode;
+        const cur = getActiveStaticImageSettings()[imgPath] || { mode: "local", url: "" };
+        if (mode === "url" && !cur.url.trim()) {
+          showToast("Masukkan Direct URL terlebih dahulu untuk gambar ini.");
+          const input = els.staticImagesList.querySelector(`.static-url-input[data-img-path="${CSS.escape(imgPath)}"]`);
+          if (input) input.focus();
+        }
+        setStaticImageSetting(imgPath, { mode });
+        renderStaticImagesModal();
+        refreshPreview();
+      });
+    });
+
+    els.staticImagesList.querySelectorAll(".static-url-input").forEach((input) => {
+      input.addEventListener("input", () => {
+        const imgPath = input.dataset.imgPath;
+        const val = input.value.trim();
+        setStaticImageSetting(imgPath, { url: val });
+        const cur = getActiveStaticImageSettings()[imgPath];
+        input.classList.toggle("missing-url", cur?.mode === "url" && !val);
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(() => refreshPreview(), 350);
+      });
+    });
+  }
+
+  function restoreSubjectForActiveTemplate() {
+    const tpl = getActiveTemplate();
+    if (!tpl) return;
+    const saved = state.preferences.subjects_by_template?.[tpl.id];
+    if (saved !== undefined) {
+      els.subjectInput.value = saved;
+    } else {
+      els.subjectInput.value = state.config?.email_subject || "";
+    }
   }
 
   function getCombinedPlaceholders() {
@@ -470,6 +676,7 @@
         template_id: active.id,
         subject: els.subjectInput.value,
         values: row ? row.values : {},
+        static_image_settings: getActiveStaticImageSettings(),
       };
       const data = await apiFetch("/api/preview", {
         method: "POST",
@@ -646,8 +853,22 @@
     els.confirmTemplate.textContent = active.name;
     els.confirmSubject.textContent = els.subjectInput.value || "(tanpa subject)";
     els.confirmDelay.textContent = `${state.config.send_delay_seconds} detik`;
-    els.confirmImageMode.textContent =
-      state.imageMode === "embed" ? "Embed ke Email (CID)" : "Gunakan URL Langsung";
+
+    const varModes = getActiveImageModes();
+    const varEntries = Object.entries(varModes);
+    els.confirmImageMode.className = "wrap-text";
+    els.confirmImageMode.textContent = varEntries.length
+      ? varEntries.map(([k, m]) => `${k}: ${m === "embed" ? "Embed" : "URL"}`).join(" · ")
+      : "—";
+
+    const staticSettings = getActiveStaticImageSettings();
+    const staticValues = Object.values(staticSettings);
+    const localCount = staticValues.filter((s) => s.mode !== "url" || !s.url.trim()).length;
+    const urlCount = staticValues.length - localCount;
+    els.confirmStaticImageMode.textContent = staticValues.length
+      ? `${localCount} Local (CID) · ${urlCount} Direct URL`
+      : "—";
+
     els.confirmCount.textContent = String(selected.length);
 
     els.confirmEmailList.innerHTML = selected
@@ -697,7 +918,8 @@
           template_id: active.id,
           subject: els.subjectInput.value,
           delay_seconds: state.config.send_delay_seconds,
-          image_mode: state.imageMode,
+          image_modes: getActiveImageModes(),
+          static_image_settings: getActiveStaticImageSettings(),
           rows: selected.map((r) => ({
             row_number: r.row_number,
             email: r.email,
@@ -792,8 +1014,10 @@
     // Template selector
     els.templateSelect.addEventListener("change", () => {
       state.activeTemplateId = els.templateSelect.value;
-      const active = getActiveTemplate();
-      els.deleteTemplateBtn.hidden = !active || active.is_default;
+      renderTemplateSelect();
+      restoreSubjectForActiveTemplate();
+      renderVariableImageModes();
+      scheduleSavePreferences();
       revalidateCurrentRows();
     });
 
@@ -807,6 +1031,9 @@
         state.templates = tplData.templates;
         state.activeTemplateId = state.templates[0]?.id || "default";
         renderTemplateSelect();
+        restoreSubjectForActiveTemplate();
+        renderVariableImageModes();
+        scheduleSavePreferences();
         revalidateCurrentRows();
         showToast("Template dihapus.");
       } catch (err) {
@@ -819,19 +1046,58 @@
       window.location.href = `/api/templates/${encodeURIComponent(state.activeTemplateId)}/excel-template?subject=${subj}`;
     });
 
-    // Image mode toggle
-    els.imgModeEmbedBtn.addEventListener("click", () => {
-      state.imageMode = "embed";
-      renderImageMode();
-    });
-    els.imgModeUrlBtn.addEventListener("click", () => {
-      state.imageMode = "url";
-      renderImageMode();
+    // Static Images modal
+    const openStaticImages = () => {
+      renderStaticImagesModal();
+      openModal("staticImagesModal");
+    };
+    els.openStaticImagesBtn.addEventListener("click", openStaticImages);
+    els.quickStaticImagesBtn.addEventListener("click", openStaticImages);
+
+    els.allStaticLocalBtn.addEventListener("click", () => {
+      const tpl = getActiveTemplate();
+      if (!tpl) return;
+      for (const img of tpl.static_images || []) {
+        setStaticImageSetting(img.path, { mode: "local" });
+      }
+      renderStaticImagesModal();
+      refreshPreview();
+      showToast("Semua static image diset ke Local (embed CID).");
     });
 
-    // Subject changes (debounced)
+    els.allStaticUrlBtn.addEventListener("click", () => {
+      const tpl = getActiveTemplate();
+      if (!tpl) return;
+      const settings = getActiveStaticImageSettings();
+      let missing = 0;
+      for (const img of tpl.static_images || []) {
+        const hasUrl = Boolean((settings[img.path]?.url || "").trim());
+        if (hasUrl) {
+          setStaticImageSetting(img.path, { mode: "url" });
+        } else {
+          missing += 1;
+        }
+      }
+      renderStaticImagesModal();
+      refreshPreview();
+      if (missing > 0) {
+        showToast(`${missing} gambar belum memiliki URL sehingga tetap Local.`);
+      } else {
+        showToast("Semua static image diset ke Direct URL.");
+      }
+    });
+
+    // Subject changes (debounced + auto-save)
     let subjectTimer = null;
     els.subjectInput.addEventListener("input", () => {
+      const tpl = getActiveTemplate();
+      if (tpl) {
+        if (!state.preferences.subjects_by_template) {
+          state.preferences.subjects_by_template = {};
+        }
+        state.preferences.subjects_by_template[tpl.id] = els.subjectInput.value;
+      }
+      scheduleSavePreferences();
       clearTimeout(subjectTimer);
       subjectTimer = setTimeout(() => {
         revalidateCurrentRows();
@@ -894,18 +1160,12 @@
       }
     });
     els.viewDesktopBtn.addEventListener("click", () => {
-      state.viewportMode = "desktop";
-      els.viewDesktopBtn.classList.add("active");
-      els.viewMobileBtn.classList.remove("active");
-      els.previewScaler.className = "preview-scaler mode-desktop";
-      updateIframeScale();
+      applyViewportMode("desktop");
+      scheduleSavePreferences();
     });
     els.viewMobileBtn.addEventListener("click", () => {
-      state.viewportMode = "mobile";
-      els.viewMobileBtn.classList.add("active");
-      els.viewDesktopBtn.classList.remove("active");
-      els.previewScaler.className = "preview-scaler mode-mobile";
-      updateIframeScale();
+      applyViewportMode("mobile");
+      scheduleSavePreferences();
     });
 
     els.previewFrame.addEventListener("load", resizeIframeToContent);
@@ -986,6 +1246,9 @@
         state.templates = tplData.templates;
         state.activeTemplateId = res.template.id;
         renderTemplateSelect();
+        restoreSubjectForActiveTemplate();
+        renderVariableImageModes();
+        scheduleSavePreferences();
         closeModal("templateModal");
         revalidateCurrentRows();
         showToast(`Template "${res.template.name}" berhasil ditambahkan.`);
@@ -1010,23 +1273,49 @@
   async function init() {
     wireEvents();
     try {
-      const [cfg, tplData] = await Promise.all([
+      const [cfg, tplData, prefs] = await Promise.all([
         apiFetch("/api/config"),
         apiFetch("/api/templates"),
+        apiFetch("/api/preferences"),
       ]);
       state.config = cfg;
       state.templates = tplData.templates || [];
-      if (state.templates.length) {
+      if (prefs && typeof prefs === "object") {
+        state.preferences = prefs;
+      }
+
+      if (state.templates.some((t) => t.id === state.preferences.active_template_id)) {
+        state.activeTemplateId = state.preferences.active_template_id;
+      } else if (state.templates.length) {
         state.activeTemplateId = state.templates[0].id;
       }
-      els.subjectInput.value = cfg.email_subject || "";
-      state.imageMode = cfg.image_mode === "url" ? "url" : "embed";
+
+      applyViewportMode(state.preferences.viewport_mode || "desktop");
       renderSmtpStatus();
-      renderImageMode();
       renderTemplateSelect();
+      restoreSubjectForActiveTemplate();
       renderPlaceholderBadges();
+      renderVariableImageModes();
       updateSendBar();
-      refreshPreview();
+
+      // Auto-reload last uploaded or default Excel file
+      try {
+        const lastData = await apiFetch("/api/excel/load-last", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            template_id: state.activeTemplateId,
+            subject: els.subjectInput.value,
+          }),
+        });
+        if (lastData && lastData.loaded) {
+          applyDataset(lastData);
+        } else {
+          refreshPreview();
+        }
+      } catch {
+        refreshPreview();
+      }
     } catch (err) {
       showToast(`Gagal memuat konfigurasi: ${err.message}`);
     }

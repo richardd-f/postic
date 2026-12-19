@@ -15,8 +15,10 @@ from email_engine import (
     ExcelDataset,
     RecipientRow,
     VALID_IMAGE_MODES,
+    VALID_STATIC_IMAGE_MODES,
     SMTPConfig,
     TemplateInfo,
+    apply_static_images_for_web_preview,
     delete_template,
     extract_placeholders,
     generate_excel_bytes,
@@ -24,10 +26,12 @@ from email_engine import (
     list_templates,
     load_excel_data,
     load_smtp_config,
+    load_user_preferences,
     read_send_log,
     render_template_string,
     rewrite_asset_paths_for_web,
     save_uploaded_template,
+    save_user_preferences,
     send_emails_batch,
     validate_dataset,
 )
@@ -39,6 +43,8 @@ def _serialize_template(info: TemplateInfo) -> dict[str, Any]:
         "name": info.name,
         "is_default": info.is_default,
         "placeholders": info.placeholders,
+        "image_placeholders": info.image_placeholders,
+        "static_images": [asdict(s) for s in info.static_images],
     }
 
 
@@ -89,12 +95,17 @@ def create_app(
     smtp_factory: Any = None,
     sleep_fn: Any = None,
     image_fetcher: Any = None,
+    prefs_path: Path | None = None,
+    state_dir: Path | None = None,
 ) -> Flask:
     """Create and configure the Flask application for local use."""
     root = (base_dir or Path(__file__).resolve().parent).resolve()
     web_dir = (Path(__file__).resolve().parent / "web").resolve()
     resolved_env = env_path if env_path is not None else (root / ".env")
     resolved_log = log_path if log_path is not None else (root / "send_log.csv")
+    resolved_prefs = prefs_path if prefs_path is not None else (root / "user_preferences.json")
+    resolved_state = state_dir if state_dir is not None else (root / ".postic_state")
+    last_upload_path = resolved_state / "last_upload.xlsx"
 
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB for zipped email templates
@@ -146,6 +157,18 @@ def create_app(
                 "has_default_excel": (root / "data.xlsx").is_file(),
             }
         )
+
+    @app.get("/api/preferences")
+    def api_get_preferences():
+        return jsonify(load_user_preferences(resolved_prefs))
+
+    @app.put("/api/preferences")
+    def api_update_preferences():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Body JSON tidak valid."}), 400
+        saved = save_user_preferences(resolved_prefs, data)
+        return jsonify(saved)
 
     @app.get("/api/templates")
     def api_list_templates():
@@ -247,13 +270,27 @@ def create_app(
         subject = request.form.get("subject", _get_config().email_subject)
 
         try:
+            raw_bytes = file.read()
             tpl = get_template(root, template_id)
             template_html = tpl.path.read_text(encoding="utf-8")
-            dataset = load_excel_data(io.BytesIO(file.read()))
+            dataset = load_excel_data(io.BytesIO(raw_bytes))
         except (FileNotFoundError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
             return jsonify({"error": f"Gagal membaca file Excel: {exc}"}), 400
+
+        try:
+            resolved_state.mkdir(parents=True, exist_ok=True)
+            last_upload_path.write_bytes(raw_bytes)
+            save_user_preferences(
+                resolved_prefs,
+                {
+                    "last_excel_filename": file.filename,
+                    "last_excel_source": "upload",
+                },
+            )
+        except OSError:
+            pass
 
         return jsonify(
             _serialize_dataset_response(file.filename, dataset, template_html, subject)
@@ -278,9 +315,53 @@ def create_app(
         except Exception as exc:
             return jsonify({"error": f"Gagal membaca data.xlsx: {exc}"}), 400
 
+        try:
+            save_user_preferences(
+                resolved_prefs,
+                {
+                    "last_excel_filename": "data.xlsx",
+                    "last_excel_source": "default",
+                },
+            )
+        except OSError:
+            pass
+
         return jsonify(
             _serialize_dataset_response("data.xlsx", dataset, template_html, subject)
         )
+
+    @app.post("/api/excel/load-last")
+    def api_load_last_excel():
+        prefs = load_user_preferences(resolved_prefs)
+        source = prefs.get("last_excel_source", "")
+        saved_name = prefs.get("last_excel_filename", "")
+
+        data = request.get_json(silent=True) or {}
+        template_id = str(data.get("template_id", prefs.get("active_template_id", "default")))
+        subject = str(data.get("subject", _get_config().email_subject))
+
+        target_path: Path | None = None
+        display_name = ""
+        if source == "upload" and last_upload_path.is_file():
+            target_path = last_upload_path
+            display_name = saved_name or "last_upload.xlsx"
+        elif source == "default" and (root / "data.xlsx").is_file():
+            target_path = root / "data.xlsx"
+            display_name = "data.xlsx"
+
+        if target_path is None:
+            return jsonify({"loaded": False})
+
+        try:
+            tpl = get_template(root, template_id)
+            template_html = tpl.path.read_text(encoding="utf-8")
+            dataset = load_excel_data(target_path)
+        except Exception:
+            return jsonify({"loaded": False})
+
+        payload = _serialize_dataset_response(display_name, dataset, template_html, subject)
+        payload["loaded"] = True
+        return jsonify(payload)
 
     @app.post("/api/excel/revalidate")
     def api_revalidate_excel():
@@ -329,6 +410,9 @@ def create_app(
         template_id = str(data.get("template_id", "default"))
         subject_tpl = str(data.get("subject", ""))
         values = data.get("values") or {}
+        static_image_settings = data.get("static_image_settings")
+        if not isinstance(static_image_settings, dict):
+            static_image_settings = None
 
         try:
             tpl = get_template(root, template_id)
@@ -336,7 +420,13 @@ def create_app(
         except (FileNotFoundError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 404
 
-        rendered_html = render_template_string(template_html, values, escape_html=True)
+        prepared_template = apply_static_images_for_web_preview(
+            template_html,
+            asset_root=tpl.asset_root,
+            url_prefix=f"/assets/{tpl.id}",
+            static_image_settings=static_image_settings,
+        )
+        rendered_html = render_template_string(prepared_template, values, escape_html=True)
         rendered_html = rewrite_asset_paths_for_web(
             rendered_html,
             asset_root=tpl.asset_root,
@@ -400,6 +490,40 @@ def create_app(
                 )
             cfg.image_mode = requested_mode
 
+        image_modes_payload: dict[str, str] | None = None
+        if "image_modes" in data and data["image_modes"] is not None:
+            if not isinstance(data["image_modes"], dict):
+                return jsonify({"error": "Format image_modes tidak valid."}), 400
+            image_modes_payload = {}
+            for k, v in data["image_modes"].items():
+                norm_k = str(k).strip().upper()
+                norm_v = str(v).strip().lower()
+                if norm_v not in VALID_IMAGE_MODES:
+                    return (
+                        jsonify({"error": f"Mode gambar tidak valid untuk '{norm_k}'."}),
+                        400,
+                    )
+                image_modes_payload[norm_k] = norm_v
+
+        static_settings_payload: dict[str, dict[str, Any]] | None = None
+        if "static_image_settings" in data and data["static_image_settings"] is not None:
+            if not isinstance(data["static_image_settings"], dict):
+                return jsonify({"error": "Format static_image_settings tidak valid."}), 400
+            static_settings_payload = {}
+            for path_key, entry in data["static_image_settings"].items():
+                if not isinstance(entry, dict):
+                    continue
+                s_mode = str(entry.get("mode", "local")).strip().lower()
+                if s_mode not in VALID_STATIC_IMAGE_MODES:
+                    return (
+                        jsonify({"error": f"Mode gambar statis tidak valid untuk '{path_key}'."}),
+                        400,
+                    )
+                static_settings_payload[str(path_key)] = {
+                    "mode": s_mode,
+                    "url": str(entry.get("url", "")).strip(),
+                }
+
         rows: list[RecipientRow] = []
         for idx, item in enumerate(raw_rows, start=1):
             upper_vals = {
@@ -449,6 +573,10 @@ def create_app(
                     kwargs["sleep_fn"] = sleep_fn
                 if image_fetcher is not None:
                     kwargs["image_fetcher"] = image_fetcher
+                if image_modes_payload is not None:
+                    kwargs["image_modes"] = image_modes_payload
+                if static_settings_payload is not None:
+                    kwargs["static_image_settings"] = static_settings_payload
                 send_emails_batch(**kwargs)
                 with jobs_lock:
                     jobs[job_id]["status"] = "done"

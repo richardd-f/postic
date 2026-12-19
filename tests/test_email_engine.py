@@ -17,16 +17,21 @@ from openpyxl import load_workbook
 from app import create_app
 from email_engine import (
     SMTPConfig,
+    extract_image_placeholders,
     extract_placeholders,
+    extract_static_images,
     generate_excel_bytes,
     generate_excel_file,
     load_excel_data,
+    load_user_preferences,
+    prepare_email_html_and_assets,
     prepare_html_and_inline_assets,
     read_send_log,
     render_previews,
     render_template_string,
     rewrite_asset_paths_for_preview,
     rewrite_asset_paths_for_web,
+    save_user_preferences,
     send_emails_batch,
     validate_dataset,
 )
@@ -571,3 +576,200 @@ def test_flask_web_ui_endpoints(tmp_path: Path):
     assert client.delete("/api/templates/default").status_code == 400
     assert client.delete(f"/api/templates/{new_id}").status_code == 200
     assert client.delete(f"/api/templates/{zip_id}").status_code == 200
+
+
+def test_extract_image_placeholders_and_static_images_default_template():
+    content = (ROOT_DIR / "template.html").read_text(encoding="utf-8")
+    img_vars = extract_image_placeholders(content)
+    assert img_vars == ["WINNER_PHOTO_URL", "MONTHLY_PHOTO_URL"]
+
+    custom = (
+        '<a href="{{LINK_ONLY}}"><img src="{{HERO_IMG}}"></a>'
+        '<div style="background-image: url(\'{{BG_IMG}}\');"></div>'
+    )
+    assert extract_image_placeholders(custom) == ["HERO_IMG", "BG_IMG"]
+
+    static_imgs = extract_static_images(content, ROOT_DIR)
+    assert len(static_imgs) == 12
+    by_path = {s.path: s for s in static_imgs}
+    assert by_path["images/3_SA_Logo.png"].default_url.endswith("/SA%20Logo.png")
+    assert by_path["images/4_CONGRATULIATIONS_2.png"].default_url.endswith(
+        "/CONGRATULIATIONS%20%282%29.png"
+    )
+    assert by_path["images/1_COnratulations2.png"].kind == "background"
+    assert by_path["images/6_Header-bg.png"].kind == "background"
+    assert all(s.default_url.startswith("https://") for s in static_imgs)
+
+
+def test_prepare_email_html_and_assets_per_variable_and_static_modes(tmp_path: Path):
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "a.png").write_bytes(b"\x89PNG\r\n\x1a\na")
+    (img_dir / "b.png").write_bytes(b"\x89PNG\r\n\x1a\nb")
+
+    tpl = (
+        '<img src="images/a.png">'
+        '<img src="images/b.png">'
+        '<img src="{{VAR_EMBED}}">'
+        '<img src="{{VAR_URL}}">'
+        "<p>{{TEXT}}</p>"
+    )
+    shared_url = "https://cdn.example.com/pic.jpg?x=1&y=2"
+    fetched: list[str] = []
+
+    def fake_fetcher(url: str):
+        fetched.append(url)
+        return (b"\xff\xd8\xff\xe0jpeg", "image", "jpeg", "pic.jpg")
+
+    rendered, assets = prepare_email_html_and_assets(
+        tpl,
+        values={"VAR_EMBED": shared_url, "VAR_URL": shared_url, "TEXT": "A & B"},
+        asset_root=tmp_path,
+        image_modes={"VAR_EMBED": "embed", "VAR_URL": "url"},
+        static_image_settings={
+            "images/a.png": {"mode": "url", "url": "https://static.example.com/a.png"},
+            "images/b.png": {"mode": "local", "url": ""},
+        },
+        image_fetcher=fake_fetcher,
+    )
+
+    assert 'src="https://static.example.com/a.png"' in rendered
+    assert 'src="cid:img0@local.mailer"' in rendered  # images/b.png
+    assert 'src="cid:img1@local.mailer"' in rendered  # VAR_EMBED
+    assert 'src="https://cdn.example.com/pic.jpg?x=1&amp;y=2"' in rendered  # VAR_URL untouched
+    assert "<p>A &amp; B</p>" in rendered
+    assert fetched == [shared_url]
+    assert len(assets) == 2
+
+
+def test_preferences_persistence_and_load_last_excel(tmp_path: Path):
+    prefs_file = tmp_path / "user_preferences.json"
+    state_dir = tmp_path / ".postic_state"
+
+    save_user_preferences(
+        prefs_file,
+        {
+            "active_template_id": "custom-1",
+            "viewport_mode": "mobile",
+            "image_modes_by_template": {"default": {"PHOTO_A": "url"}},
+        },
+    )
+    loaded = load_user_preferences(prefs_file)
+    assert loaded["active_template_id"] == "custom-1"
+    assert loaded["viewport_mode"] == "mobile"
+    assert loaded["image_modes_by_template"] == {"default": {"PHOTO_A": "url"}}
+
+    (tmp_path / "template.html").write_text(
+        '<p>{{NAMA}}</p><img src="images/s.png"><img src="{{FOTO}}">',
+        encoding="utf-8",
+    )
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "s.png").write_bytes(b"\x89PNG\r\n\x1a\ns")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "GMAIL_USER=test@gmail.com\n"
+        "GMAIL_APP_PASSWORD=abcd efgh ijkl mnop\n"
+        "EMAIL_SUBJECT=Hai {{NAMA}}\n"
+        "SEND_DELAY_SECONDS=0\n",
+        encoding="utf-8",
+    )
+
+    flask_app = create_app(
+        base_dir=tmp_path,
+        env_path=env_file,
+        log_path=tmp_path / "send_log.csv",
+        prefs_path=prefs_file,
+        state_dir=state_dir,
+        smtp_factory=lambda h, p, context=None: FakeSMTP(h, p, context=context),
+        sleep_fn=lambda _: None,
+        image_fetcher=lambda url: (b"\x89PNG\r\n\x1a\nr", "image", "png", "r.png"),
+    )
+    client = flask_app.test_client()
+
+    # Before upload, load-last returns loaded=False cleanly
+    assert client.post("/api/excel/load-last", json={}).get_json()["loaded"] is False
+
+    # PUT/GET preferences
+    put_res = client.put(
+        "/api/preferences",
+        json={
+            "active_template_id": "default",
+            "image_modes_by_template": {"default": {"FOTO": "url"}},
+            "static_images_by_template": {
+                "default": {
+                    "images/s.png": {"mode": "url", "url": "https://cdn.example.com/s.png"}
+                }
+            },
+        },
+    )
+    assert put_res.status_code == 200
+    assert client.get("/api/preferences").get_json()["image_modes_by_template"] == {
+        "default": {"FOTO": "url"}
+    }
+
+    # Upload Excel -> auto-saved as last_upload.xlsx and reloaded by /api/excel/load-last
+    xlsx_path = tmp_path / "saved.xlsx"
+    generate_excel_file(
+        ["NAMA", "FOTO"],
+        xlsx_path,
+        sample_rows=[
+            {"email": "a@example.com", "NAMA": "Dina", "FOTO": "https://cdn.example.com/f.png"}
+        ],
+    )
+    up = client.post(
+        "/api/excel/upload",
+        data={
+            "template_id": "default",
+            "subject": "Hai {{NAMA}}",
+            "file": (io.BytesIO(xlsx_path.read_bytes()), "saved.xlsx"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert up.status_code == 200
+
+    reloaded = client.post("/api/excel/load-last", json={"template_id": "default"}).get_json()
+    assert reloaded["loaded"] is True
+    assert reloaded["filename"] == "saved.xlsx"
+    assert len(reloaded["rows"]) == 1
+
+    # Preview respects static image Direct URL override
+    prev = client.post(
+        "/api/preview",
+        json={
+            "template_id": "default",
+            "subject": "Hai {{NAMA}}",
+            "values": {"NAMA": "Dina", "FOTO": "https://cdn.example.com/f.png"},
+            "static_image_settings": {
+                "images/s.png": {"mode": "url", "url": "https://cdn.example.com/s.png"}
+            },
+        },
+    ).get_json()
+    assert 'src="https://cdn.example.com/s.png"' in prev["rendered_html"]
+
+    # Reject invalid image_modes or static_image_settings mode
+    assert (
+        client.post(
+            "/api/send",
+            json={
+                "template_id": "default",
+                "subject": "Hai {{NAMA}}",
+                "image_modes": {"FOTO": "bogus"},
+                "rows": [{"row_number": 2, "email": "a@example.com", "values": {}}],
+            },
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/send",
+            json={
+                "template_id": "default",
+                "subject": "Hai {{NAMA}}",
+                "static_image_settings": {"images/s.png": {"mode": "bogus", "url": ""}},
+                "rows": [{"row_number": 2, "email": "a@example.com", "values": {}}],
+            },
+        ).status_code
+        == 400
+    )

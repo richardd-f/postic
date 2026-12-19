@@ -45,6 +45,11 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           Format Excel
         </button>
+
+        <button id="openStaticImagesBtn" class="btn btn-secondary" type="button" title="Atur tiap gambar statis template (Local Embed atau Direct URL)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span id="staticImagesBtnLabel">Static Images</span>
+        </button>
       </div>
 
       <div class="topbar-right">
@@ -76,12 +81,14 @@
             </div>
             <div id="placeholderBadges" class="badge-list"></div>
             <div class="field-group image-mode-group">
-              <span class="field-label">Mode Gambar Saat Kirim</span>
-              <div class="segmented-control" role="group" aria-label="Mode gambar saat kirim">
-                <button id="imgModeEmbedBtn" class="segmented-btn active" type="button" data-image-mode="embed">Embed ke Email (Default)</button>
-                <button id="imgModeUrlBtn" class="segmented-btn" type="button" data-image-mode="url">Gunakan URL Langsung</button>
+              <div class="inline-header">
+                <span class="field-label">Mode Gambar Variabel Saat Kirim</span>
+                <button id="quickStaticImagesBtn" class="link-btn" type="button">Atur Static Images →</button>
               </div>
-              <p id="imageModeHint" class="field-hint">Gambar lokal &amp; URL dari Excel diunduh lalu disematkan langsung ke email (CID). Baris gagal jika URL tidak bisa diunduh.</p>
+              <div id="variableImageModesList" class="var-image-list">
+                <span class="empty-hint">Tidak ada variabel gambar pada template ini.</span>
+              </div>
+              <p class="field-hint"><strong>Embed</strong> mengunduh &amp; menyematkan gambar ke email (CID); baris gagal jika URL tidak dapat diunduh. <strong>URL</strong> memakai link langsung. Konfigurasi tersimpan otomatis.</p>
             </div>
           </div>
 
@@ -274,8 +281,12 @@
             <dd id="confirmDelay">—</dd>
           </div>
           <div>
-            <dt>Mode Gambar</dt>
+            <dt>Mode Gambar Variabel</dt>
             <dd id="confirmImageMode">—</dd>
+          </div>
+          <div>
+            <dt>Static Images</dt>
+            <dd id="confirmStaticImageMode">—</dd>
           </div>
         </dl>
 
@@ -303,6 +314,34 @@
         <div id="progressLog" class="progress-log"></div>
         <div class="modal-footer">
           <button id="progressDoneBtn" type="button" class="btn btn-secondary" data-close-modal="sendModal" disabled>Tutup</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Static Template Images -->
+  <div id="staticImagesModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="staticImagesModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 id="staticImagesModalTitle" class="modal-title">Static Template Images</h3>
+          <p class="modal-subtitle">Pilih untuk tiap gambar statis: gunakan file lokal (embed CID) atau Direct URL link.</p>
+        </div>
+        <div class="modal-header-actions">
+          <button id="allStaticLocalBtn" class="btn btn-secondary btn-sm" type="button">Semua Local</button>
+          <button id="allStaticUrlBtn" class="btn btn-secondary btn-sm" type="button">Semua Direct URL</button>
+          <button class="icon-btn" type="button" data-close-modal="staticImagesModal" aria-label="Tutup">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="staticImagesList" class="static-image-list">
+          <span class="empty-hint">Tidak ada gambar statis lokal pada template ini.</span>
+        </div>
+        <div class="modal-footer">
+          <span class="footer-note">Perubahan otomatis tersimpan &amp; langsung diterapkan ke preview.</span>
+          <button type="button" class="btn btn-primary" data-close-modal="staticImagesModal">Selesai</button>
         </div>
       </div>
     </div>

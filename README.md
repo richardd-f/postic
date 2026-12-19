@@ -39,8 +39,10 @@ python main.py --ui
 2. Click **Format Excel** to download a ready-to-fill `.xlsx` matching the template's placeholders.
 3. Drag and drop your filled `.xlsx` file into the upload area.
 4. Click any recipient row to preview the email (Desktop or Mobile view).
-5. Choose how images are sent: **Embed ke Email (Default)** downloads and embeds images directly inside the email, while **Gunakan URL Langsung** keeps external image URLs as links.
+5. Choose **Embed** (downloads and embeds via CID) or **URL** (keeps direct link) separately for each detected image variable, and click **Static Images** to choose **Local** (embed CID) or **Direct URL** for each static template image.
 6. Check the recipients you want to email, click **Kirim**, review the recipient list, and confirm.
+
+Your settings (selected template, subject, image modes, preview view, and last `.xlsx` file) are automatically saved locally and restored the next time you open Postic.
 
 ### CLI
 
