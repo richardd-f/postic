@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UC Mailer — Dynamic Email Automation</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect width="28" height="28" rx="6" fill="#29408c"/>
+            <path d="M6.5 9.5L14 15L21.5 9.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="6.5" y="9" width="15" height="10.5" rx="1.8" stroke="#ffffff" stroke-width="1.6"/>
+          </svg>
+          <div class="brand-text">
+            <span class="brand-name">UC Mailer</span>
+            <span class="brand-sub">Dynamic Email Automation</span>
+          </div>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="template-picker">
+          <label for="templateSelect" class="sr-only">Pilih Template</label>
+          <select id="templateSelect" class="select-control" aria-label="Pilih template email"></select>
+          <button id="deleteTemplateBtn" class="icon-btn icon-btn-danger" type="button" title="Hapus template kustom" hidden>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+          </button>
+        </div>
+
+        <button id="newTemplateBtn" class="btn btn-secondary" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          Template Baru
+        </button>
+
+        <button id="downloadExcelBtn" class="btn btn-secondary" type="button" title="Download file Excel kosong sesuai placeholder template aktif">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Format Excel
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <span id="smtpStatusPill" class="status-pill status-neutral" title="Status konfigurasi SMTP di .env">
+          <span class="status-dot"></span>
+          <span id="smtpStatusText">Memeriksa SMTP...</span>
+        </span>
+        <button id="openLogsBtn" class="btn btn-secondary" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          Riwayat Log
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left Panel: Configuration, Excel Dropzone & Recipient List -->
+      <section class="panel panel-left">
+        <div class="panel-scroll">
+          <!-- Template Variables & Subject -->
+          <div class="section-block">
+            <div class="section-header">
+              <h2 class="section-title">Variabel Template &amp; Subject</h2>
+              <span id="placeholderCount" class="section-meta">0 variabel</span>
+            </div>
+            <div class="field-group">
+              <label for="subjectInput" class="field-label">Subject Email (mendukung placeholder <code>{{...}}</code>)</label>
+              <input id="subjectInput" type="text" class="text-input" placeholder="Contoh: Selamat atas Prestasi {{NAMA}}!">
+            </div>
+            <div id="placeholderBadges" class="badge-list"></div>
+          </div>
+
+          <!-- Excel Drag & Drop -->
+          <div class="section-block">
+            <div class="section-header">
+              <h2 class="section-title">Data Penerima (.xlsx)</h2>
+              <button id="loadDefaultExcelBtn" class="link-btn" type="button" hidden>Muat data.xlsx</button>
+            </div>
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Unggah file Excel dengan klik atau seret ke sini">
+              <input id="excelFileInput" type="file" accept=".xlsx" hidden>
+              <svg class="dropzone-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+                <path d="M12 18v-6"/>
+                <path d="m9 15 3-3 3 3"/>
+              </svg>
+              <div class="dropzone-copy">
+                <p id="dropzoneTitle" class="dropzone-title">Seret file <strong>.xlsx</strong> ke sini, atau klik untuk memilih</p>
+                <p id="dropzoneSub" class="dropzone-sub">Header Excel dicocokkan otomatis dengan variabel template secara dinamis.</p>
+              </div>
+            </div>
+            <div id="validationAlerts" class="alerts-stack"></div>
+          </div>
+
+          <!-- Recipient Send List -->
+          <div class="section-block section-recipients">
+            <div class="section-header">
+              <div class="recipients-title-row">
+                <h2 class="section-title">Daftar Penerima</h2>
+                <span id="recipientStats" class="section-meta">Belum ada data</span>
+              </div>
+              <input id="recipientSearch" type="search" class="search-input" placeholder="Cari email atau data...">
+            </div>
+
+            <div id="recipientTableWrap" class="table-wrap">
+              <table class="data-table">
+                <thead id="recipientThead">
+                  <tr>
+                    <th class="col-check"><input id="selectAllCheckbox" type="checkbox" aria-label="Pilih semua penerima valid" disabled></th>
+                    <th class="col-num">#</th>
+                    <th>Email</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="recipientTbody">
+                  <tr>
+                    <td colspan="4" class="empty-cell">Unggah file Excel atau klik "Muat data.xlsx" untuk melihat daftar penerima.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sticky Send Action Bar -->
+        <footer class="send-bar">
+          <div class="send-bar-info">
+            <span id="selectedSummary" class="send-summary">0 penerima dipilih</span>
+            <span id="delaySummary" class="send-delay">Jeda 2.5 detik/email</span>
+          </div>
+          <button id="sendBtn" class="btn btn-primary" type="button" disabled>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            Kirim ke 0 Penerima
+          </button>
+        </footer>
+      </section>
+
+      <!-- Right Panel: Live Email Preview -->
+      <section class="panel panel-right">
+        <div class="preview-header">
+          <div class="preview-nav">
+            <button id="prevRowBtn" class="icon-btn" type="button" title="Penerima sebelumnya" disabled>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <span id="previewCounter" class="preview-counter">0 / 0</span>
+            <button id="nextRowBtn" class="icon-btn" type="button" title="Penerima berikutnya" disabled>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+            <span id="previewRecipient" class="preview-recipient">Template Preview</span>
+          </div>
+
+          <div class="viewport-toggle" role="group" aria-label="Ukuran layar preview">
+            <button id="viewDesktopBtn" class="toggle-btn active" type="button">Desktop</button>
+            <button id="viewMobileBtn" class="toggle-btn" type="button">Mobile</button>
+          </div>
+        </div>
+
+        <div class="preview-meta">
+          <span class="preview-meta-label">Subject:</span>
+          <span id="previewSubject" class="preview-meta-value">—</span>
+        </div>
+
+        <div id="previewStage" class="preview-stage">
+          <div id="previewScaler" class="preview-scaler mode-desktop">
+            <iframe
+              id="previewFrame"
+              class="preview-frame"
+              title="Preview email HTML"
+              sandbox="allow-same-origin"
+            ></iframe>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Tambah Template HTML Baru -->
+  <div id="templateModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="templateModalTitle">
+      <div class="modal-header">
+        <h3 id="templateModalTitle" class="modal-title">Tambah Template HTML Baru</h3>
+        <button class="icon-btn" type="button" data-close-modal="templateModal" aria-label="Tutup">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <form id="templateForm" class="modal-body">
+        <div class="field-group">
+          <label for="newTemplateName" class="field-label">Nama Template</label>
+          <input id="newTemplateName" type="text" class="text-input" placeholder="Contoh: Undangan Wisuda 2026" required>
+        </div>
+
+        <div class="tab-bar" role="tablist">
+          <button id="tabUploadBtn" class="tab-btn active" type="button" role="tab" aria-selected="true">Upload File (.html / .zip)</button>
+          <button id="tabPasteBtn" class="tab-btn" type="button" role="tab" aria-selected="false">Paste Kode HTML</button>
+        </div>
+
+        <div id="tabUploadPanel" class="tab-panel">
+          <div id="tplDropzone" class="dropzone dropzone-compact" tabindex="0" role="button">
+            <input id="tplFileInput" type="file" accept=".html,.htm,.zip" hidden>
+            <p id="tplDropzoneTitle" class="dropzone-title">Seret file <strong>.html</strong> atau <strong>.zip</strong> (export RGE Studio)</p>
+            <p class="dropzone-sub">File .zip otomatis mengekstrak HTML beserta folder gambarnya.</p>
+          </div>
+          <div class="field-group">
+            <label for="tplImagesInput" class="field-label">File gambar pendukung (opsional jika upload .html terpisah)</label>
+            <input id="tplImagesInput" type="file" accept="image/*" multiple class="file-input-plain">
+          </div>
+        </div>
+
+        <div id="tabPastePanel" class="tab-panel" hidden>
+          <div class="field-group">
+            <label for="tplHtmlTextarea" class="field-label">Kode HTML Template</label>
+            <textarea id="tplHtmlTextarea" class="textarea-input" rows="8" placeholder="Tempel kode HTML lengkap dengan placeholder seperti {{NAMA}}..."></textarea>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">Placeholder <code>{{...}}</code> yang terdeteksi:</span>
+          <div id="detectedTplPlaceholders" class="badge-list">
+            <span class="empty-hint">Belum ada file atau kode HTML.</span>
+          </div>
+        </div>
+
+        <div id="templateFormError" class="alert alert-error" hidden></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="templateModal">Batal</button>
+          <button id="saveTemplateBtn" type="submit" class="btn btn-primary">Simpan Template</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Konfirmasi & Progress Pengiriman -->
+  <div id="sendModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="sendModalTitle">
+      <div class="modal-header">
+        <h3 id="sendModalTitle" class="modal-title">Konfirmasi Pengiriman Email</h3>
+        <button id="sendModalCloseBtn" class="icon-btn" type="button" data-close-modal="sendModal" aria-label="Tutup">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div id="sendConfirmView" class="modal-body">
+        <dl class="summary-grid">
+          <div>
+            <dt>Pengirim</dt>
+            <dd id="confirmSender">—</dd>
+          </div>
+          <div>
+            <dt>Template</dt>
+            <dd id="confirmTemplate">—</dd>
+          </div>
+          <div>
+            <dt>Subject</dt>
+            <dd id="confirmSubject">—</dd>
+          </div>
+          <div>
+            <dt>Jeda / Penerima</dt>
+            <dd id="confirmDelay">—</dd>
+          </div>
+        </dl>
+
+        <div class="field-group">
+          <span class="field-label">Daftar alamat email yang akan langsung menerima email (<strong id="confirmCount">0</strong>):</span>
+          <div id="confirmEmailList" class="email-confirm-list"></div>
+        </div>
+
+        <div id="confirmWarning" class="alert alert-warning" hidden></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="sendModal">Batal</button>
+          <button id="confirmSendBtn" type="button" class="btn btn-primary">Kirim Sekarang</button>
+        </div>
+      </div>
+
+      <div id="sendProgressView" class="modal-body" hidden>
+        <div class="progress-head">
+          <span id="progressStatusLabel" class="progress-label">Mengirim email...</span>
+          <span id="progressCounts" class="progress-counts">0 / 0</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div id="progressLog" class="progress-log"></div>
+        <div class="modal-footer">
+          <button id="progressDoneBtn" type="button" class="btn btn-secondary" data-close-modal="sendModal" disabled>Tutup</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Riwayat Log -->
+  <div id="logsModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="logsModalTitle">
+      <div class="modal-header">
+        <h3 id="logsModalTitle" class="modal-title">Riwayat Pengiriman (send_log.csv)</h3>
+        <div class="modal-header-actions">
+          <button id="refreshLogsBtn" class="btn btn-secondary btn-sm" type="button">Muat Ulang</button>
+          <button class="icon-btn" type="button" data-close-modal="logsModal" aria-label="Tutup">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="table-wrap table-wrap-modal">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Waktu</th>
+                <th>Email</th>
+                <th>Subject</th>
+                <th>Status</th>
+                <th>Keterangan</th>
+              </tr>
+            </thead>
+            <tbody id="logsTbody">
+              <tr><td colspan="5" class="empty-cell">Belum ada riwayat pengiriman.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
