@@ -556,7 +556,7 @@ def fetch_remote_image(
     max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
 ) -> tuple[bytes, str, str, str]:
     """Download a remote image URL and validate that it is an ``image/*`` payload."""
-    req = Request(url, headers={"User-Agent": "MailForge/1.0"})
+    req = Request(url, headers={"User-Agent": "Postic/1.0"})
     with urlopen(req, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
         if len(data) > max_bytes:

@@ -1,4 +1,4 @@
-# MailForge — Dynamic HTML Email Automation Sender (Excel ke Gmail SMTP)
+# Postic — Dynamic HTML Email Automation Sender (Excel ke Gmail SMTP)
 
 Aplikasi CLI dan **Web UI lokal** berbasis Python untuk mengisi template email HTML (hasil export RGE Studio maupun template custom lainnya) secara otomatis dari file Excel (`.xlsx`), mem-preview hasilnya, lalu mengirimkannya ke masing-masing penerima melalui **Gmail SMTP (App Password)**.
 
@@ -91,7 +91,7 @@ Gmail mewajibkan **App Password** (16 digit) — **bukan** password login Google
 1. Buka [myaccount.google.com/security](https://myaccount.google.com/security).
 2. Pastikan **2-Step Verification (Verifikasi 2 Langkah)** dalam keadaan **Aktif**.
 3. Di kotak pencarian atas halaman akun Google, ketik **App passwords** (Sandi aplikasi), lalu buka menunya.
-4. Beri nama aplikasi, misalnya `MailForge`, lalu klik **Create / Buat**.
+4. Beri nama aplikasi, misalnya `Postic`, lalu klik **Create / Buat**.
 5. Salin 16 karakter password yang muncul dan tempelkan ke `GMAIL_APP_PASSWORD` di file `.env` (spasi boleh dibiarkan atau dihapus, aplikasi otomatis membersihkannya).
 
 ---
