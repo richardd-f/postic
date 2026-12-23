@@ -454,33 +454,61 @@ def _best_image_url_from_node(node: dict[str, Any]) -> str:
     return ""
 
 
-def _extract_urls_from_json_obj(obj: Any) -> list[str]:
-    """Recursively locate Instagram sidecar / carousel media image URLs in exact order."""
-    if isinstance(obj, dict):
-        # 1. Classic GraphQL sidecar
-        sidecar = obj.get("edge_sidecar_to_children")
-        if isinstance(sidecar, dict) and isinstance(sidecar.get("edges"), list):
-            urls = []
-            for edge in sidecar["edges"]:
-                node = edge.get("node") if isinstance(edge, dict) else None
-                if isinstance(node, dict):
-                    img_url = _best_image_url_from_node(node)
-                    if img_url:
-                        urls.append(img_url)
-            if urls:
-                return urls
+def _extract_urls_from_media_dict(obj: dict[str, Any]) -> list[str]:
+    """Extract ordered carousel image URLs directly from a single Instagram media dict."""
+    # 1. Classic GraphQL sidecar
+    sidecar = obj.get("edge_sidecar_to_children")
+    if isinstance(sidecar, dict) and isinstance(sidecar.get("edges"), list):
+        urls = []
+        for edge in sidecar["edges"]:
+            node = edge.get("node") if isinstance(edge, dict) else None
+            if isinstance(node, dict):
+                img_url = _best_image_url_from_node(node)
+                if img_url:
+                    urls.append(img_url)
+        if urls:
+            return urls
 
-        # 2. Private/web API carousel_media
-        cm = obj.get("carousel_media")
-        if isinstance(cm, list) and cm:
-            urls = []
-            for item in cm:
-                if isinstance(item, dict):
-                    img_url = _best_image_url_from_node(item)
-                    if img_url:
-                        urls.append(img_url)
-            if urls:
-                return urls
+    # 2. Private/web API carousel_media
+    cm = obj.get("carousel_media")
+    if isinstance(cm, list) and cm:
+        urls = []
+        for item in cm:
+            if isinstance(item, dict):
+                img_url = _best_image_url_from_node(item)
+                if img_url:
+                    urls.append(img_url)
+        if urls:
+            return urls
+
+    return []
+
+
+def _extract_urls_from_json_obj(obj: Any, *, shortcode: str | None = None) -> list[str]:
+    """Recursively locate Instagram sidecar / carousel media image URLs in exact order."""
+    if shortcode is not None:
+        best: list[str] = []
+
+        def _walk(node: Any) -> None:
+            nonlocal best
+            if isinstance(node, dict):
+                if node.get("code") == shortcode or node.get("shortcode") == shortcode:
+                    found = _extract_urls_from_media_dict(node)
+                    if len(found) > len(best):
+                        best = found
+                for val in node.values():
+                    _walk(val)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        _walk(obj)
+        return best
+
+    if isinstance(obj, dict):
+        direct = _extract_urls_from_media_dict(obj)
+        if direct:
+            return direct
 
         for val in obj.values():
             found = _extract_urls_from_json_obj(val)
@@ -680,64 +708,111 @@ def _scrape_via_playwright(shortcode: str, diagnostics: list[str] | None = None)
     post_url = f"https://www.instagram.com/p/{shortcode}/?img_index=1"
     captured_urls: list[str] = []
 
+    def _dismiss_dialog(page: Any) -> None:
+        dialog = page.locator('[role="dialog"]').first
+        try:
+            if not dialog.is_visible(timeout=400):
+                return
+        except Exception:
+            return
+
+        dismiss_selectors = (
+            '[role="dialog"] [role="button"]:has(svg[aria-label="Close"])',
+            '[role="dialog"] [role="button"]:has(svg[aria-label="Tutup"])',
+            '[role="dialog"] svg[aria-label="Close"]',
+            '[role="dialog"] svg[aria-label="Tutup"]',
+            '[role="dialog"] button[aria-label="Close"]',
+            '[role="dialog"] button[aria-label="Tutup"]',
+        )
+        for close_sel in dismiss_selectors:
+            try:
+                el = page.locator(close_sel).first
+                if el.is_visible(timeout=600):
+                    el.click(timeout=1500)
+                    page.wait_for_timeout(250)
+                    break
+            except Exception:
+                pass
+
+        try:
+            if dialog.is_visible(timeout=300):
+                page.evaluate(
+                    """() => {
+                        const svg = document.querySelector(
+                            '[role="dialog"] svg[aria-label="Close"], [role="dialog"] svg[aria-label="Tutup"]'
+                        );
+                        if (!svg) return;
+                        const btn = svg.closest('[role="button"], button') || svg;
+                        btn.click();
+                    }"""
+                )
+                page.wait_for_timeout(250)
+        except Exception:
+            pass
+
+        try:
+            if dialog.is_visible(timeout=300):
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(250)
+        except Exception:
+            pass
+
+    def _find_next_btn(page: Any) -> Any | None:
+        for sel in (
+            'main button[aria-label="Next"]',
+            'main button[aria-label="Berikutnya"]',
+            'main button:has(div._9zm2)',
+        ):
+            try:
+                btn = page.locator(sel).first
+                if btn.is_visible(timeout=800):
+                    return btn
+            except Exception:
+                pass
+        return None
+
     with sync_playwright() as p:
         browser = _launch_playwright_browser(p, diagnostics=diagnostics)
         try:
-            context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 900})
+            context = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1280, "height": 900},
+                locale="en-US",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+            )
             page = context.new_page()
 
             def _on_response(response):
                 try:
-                    ctype = response.headers.get("content-type", "")
-                    if "json" in ctype and ("graphql" in response.url or "/api/v1/" in response.url):
-                        data = response.json()
-                        found = _extract_urls_from_json_obj(data)
-                        if len(found) > len(captured_urls):
-                            captured_urls[:] = found
+                    url = response.url
+                    if "graphql" not in url and "/api/v1/" not in url:
+                        return
+                    ctype = response.headers.get("content-type", "").lower()
+                    if not ("json" in ctype or "javascript" in ctype or "text/plain" in ctype):
+                        return
+                    text = response.text()
+                    if text.startswith("for (;;);"):
+                        text = text[len("for (;;);"):]
+                    data = json.loads(text)
+                    found = _extract_urls_from_json_obj(data, shortcode=shortcode)
+                    if len(found) > len(captured_urls):
+                        captured_urls[:] = found
                 except Exception:
                     pass
 
             page.on("response", _on_response)
             page.goto(post_url, wait_until="domcontentloaded", timeout=30000)
 
-            # Wait briefly for either the carousel images or the optional signup/login dialog
-            try:
-                page.wait_for_selector('main ul li img, [role="dialog"]', timeout=15000)
-            except Exception:
-                pass
-
-            # Dismiss non-mandatory signup/login popup if shown (never bypasses a real login wall)
-            dismiss_selectors = (
-                '[role="dialog"] [role="button"]:has(svg[aria-label="Close"])',
-                '[role="dialog"] svg[aria-label="Close"]',
-                'button[aria-label="Close"]',
-            )
-            for close_sel in dismiss_selectors:
-                try:
-                    el = page.locator(close_sel).first
-                    if el.is_visible(timeout=1500):
-                        el.click()
-                        page.wait_for_timeout(300)
-                        break
-                except Exception:
-                    pass
-
-            try:
-                if page.locator('[role="dialog"]').first.is_visible(timeout=500):
-                    page.keyboard.press("Escape")
-                    page.wait_for_timeout(300)
-            except Exception:
-                pass
-
             try:
                 page.wait_for_selector('main ul li[style*="translateX"] img', timeout=15000)
             except Exception:
-                pass
+                try:
+                    page.wait_for_selector('main ul li img', timeout=5000)
+                except Exception:
+                    pass
 
-            if len(captured_urls) >= 2:
-                if diagnostics is not None:
-                    diagnostics.append(f"Playwright GraphQL: {len(captured_urls)} slide")
-                return captured_urls
+            page.wait_for_timeout(600)
+            _dismiss_dialog(page)
 
             extract_js = r"""() => {
                 const main = document.querySelector('main');
@@ -786,19 +861,95 @@ def _scrape_via_playwright(shortcode: str, diagnostics: list[str] | None = None)
                         slides_by_x[x_val] = src_val
 
             _collect_dom_slides()
-            max_steps = max(expected_count + 2, 25)
+
+            if expected_count > 0 and len(captured_urls) >= expected_count:
+                if diagnostics is not None:
+                    diagnostics.append(
+                        f"Playwright GraphQL lengkap: expected_dots={expected_count}, GraphQL={len(captured_urls)}"
+                    )
+                return captured_urls
+
+            max_steps = max(expected_count + 4, 30)
+            stagnant_clicks = 0
             for _ in range(max_steps):
                 if expected_count > 0 and len(slides_by_x) >= expected_count:
                     break
-                next_btn = page.locator('main button[aria-label="Next"]').first
-                try:
-                    if not next_btn.is_visible(timeout=1200):
-                        break
-                    next_btn.click()
-                    page.wait_for_timeout(550)
-                    _collect_dom_slides()
-                except Exception:
+                _dismiss_dialog(page)
+                next_btn = _find_next_btn(page)
+                if next_btn is None:
                     break
+
+                prev_count = len(slides_by_x)
+                clicked = False
+                click_errors: list[str] = []
+
+                try:
+                    next_btn.click(timeout=2500)
+                    clicked = True
+                except Exception as exc:
+                    click_errors.append(f"click: {type(exc).__name__}")
+
+                if not clicked:
+                    _dismiss_dialog(page)
+                    try:
+                        next_btn.click(timeout=2000, force=True)
+                        clicked = True
+                    except Exception as exc:
+                        click_errors.append(f"force: {type(exc).__name__}")
+
+                if not clicked:
+                    try:
+                        next_btn.evaluate("el => el.click()")
+                        clicked = True
+                    except Exception as exc:
+                        click_errors.append(f"js: {type(exc).__name__}")
+
+                if not clicked:
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            f"Playwright gagal klik Next ({', '.join(click_errors)}) pada {prev_count} slide"
+                        )
+                    break
+
+                for _ in range(6):
+                    page.wait_for_timeout(250)
+                    _collect_dom_slides()
+                    if len(slides_by_x) > prev_count:
+                        break
+
+                if len(slides_by_x) > prev_count:
+                    stagnant_clicks = 0
+                else:
+                    stagnant_clicks += 1
+                    if stagnant_clicks >= 3:
+                        break
+
+            # Direct ?img_index=k fallback if virtualized Next clicking missed any slides
+            if expected_count > 0 and len(slides_by_x) < expected_count:
+                jump_indices = list(range(3, expected_count + 1, 2))
+                if expected_count not in jump_indices:
+                    jump_indices.append(expected_count)
+                for idx in jump_indices:
+                    if len(slides_by_x) >= expected_count:
+                        break
+                    try:
+                        page.goto(
+                            f"https://www.instagram.com/p/{shortcode}/?img_index={idx}",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        try:
+                            page.wait_for_selector('main ul li[style*="translateX"] img', timeout=8000)
+                        except Exception:
+                            pass
+                        _dismiss_dialog(page)
+                        _collect_dom_slides()
+                    except Exception:
+                        pass
+                if diagnostics is not None:
+                    diagnostics.append(
+                        f"Playwright fallback ?img_index selesai: terkumpul {len(slides_by_x)}/{expected_count} slide"
+                    )
 
             dom_urls = _sort_dom_carousel_slides(list(slides_by_x.items()))
             result = dom_urls if len(dom_urls) >= len(captured_urls) else captured_urls
@@ -1033,16 +1184,18 @@ def _vision_extract_prompt() -> str:
         "{\n"
         '  "detection_ok": true,\n'
         '  "failure_reason": "",\n'
+        '  "partial_warning": "",\n'
         '  "achievement_title": "string judul lengkap prestasi + nama acara yang tertulis di poster",\n'
         '  "students": [\n'
         '    {"name": "Nama Lengkap Mahasiswa", "program_raw": "Prodi tertulis", "year_raw": "2024"}\n'
         "  ]\n"
         "}\n"
         "Aturan penting:\n"
-        "1. HANYA masukkan MAHASISWA/PEMENANG. JANGAN masukkan Dosen Pembimbing, Pembina, Pelatih, Coach, atau nama juri.\n"
-        "2. Jika satu poster menampilkan banyak mahasiswa (misal 3, 5, atau 10 nama), masukkan SEMUANYA ke array students.\n"
-        "3. Jika nama mahasiswa ATAU judul prestasi tidak bisa terbaca/tidak ditemukan sama sekali di gambar, set detection_ok=false dan tulis alasannya di failure_reason.\n"
-        "4. Kembalikan JSON valid saja tanpa teks tambahan."
+        "1. HANYA masukkan MAHASISWA/PEMENANG yang namanya TERTULIS sebagai teks di poster. JANGAN masukkan Dosen Pembimbing, Pembina, Pelatih, Coach, atau nama juri.\n"
+        "2. Jika satu poster menampilkan banyak mahasiswa (misal 3, 5, atau 10 nama tertulis), masukkan SEMUANYA ke array students.\n"
+        "3. Jika jumlah orang di foto lebih banyak daripada nama mahasiswa yang tertulis di poster (misal foto berisi 5 orang tetapi hanya 3 nama tertulis), TETAP set detection_ok=true, masukkan semua nama mahasiswa yang tertulis ke array students, abaikan orang lain yang tidak tercantum namanya, dan tulis catatan singkat di partial_warning (contoh: 'Foto menampilkan 5 orang, hanya 3 nama tercantum di poster').\n"
+        "4. Set detection_ok=false HANYA jika TIDAK ADA SATU PUN nama mahasiswa yang bisa dibaca ATAU judul prestasi tidak ditemukan sama sekali di gambar, lalu tulis alasannya di failure_reason.\n"
+        "5. Kembalikan JSON valid saja tanpa teks tambahan."
     )
 
 
@@ -1151,6 +1304,7 @@ def analyze_and_match_slide(
 
     detection_ok = bool(vision_data.get("detection_ok", False))
     failure_reason = _collapse_ws(vision_data.get("failure_reason", ""))
+    partial_warning = _collapse_ws(vision_data.get("partial_warning", ""))
     slide_title = _collapse_ws(vision_data.get("achievement_title", ""))
     raw_students = vision_data.get("students") if isinstance(vision_data.get("students"), list) else []
     detected_students = [
@@ -1163,7 +1317,7 @@ def analyze_and_match_slide(
         if isinstance(s, dict) and _collapse_ws(s.get("name", ""))
     ]
 
-    if not detection_ok or not slide_title or not detected_students:
+    if not slide_title or not detected_students:
         reason = failure_reason or (
             "Judul prestasi tidak terdeteksi" if not slide_title else "Nama mahasiswa tidak terdeteksi"
         )
@@ -1182,6 +1336,22 @@ def analyze_and_match_slide(
             )
         ]
 
+    # If Gemini flagged detection_ok=false (e.g. photo has more people than listed names)
+    # but still returned a title and written student names, proceed and emit orange WARNING.
+    if not detection_ok and not partial_warning and failure_reason:
+        partial_warning = failure_reason
+
+    def _compose_warning(base_warning: str) -> str:
+        if base_warning and partial_warning:
+            return f"{base_warning}; {partial_warning}"
+        if base_warning:
+            return base_warning
+        if partial_warning:
+            if partial_warning.upper().startswith("WARNING:"):
+                return partial_warning
+            return f"WARNING: {partial_warning}"
+        return ""
+
     # Pass 2: Match detected students & title against trusted Excel candidates
     detected_names = [s["name"] for s in detected_students]
     candidates = rank_trusted_candidates(slide_title, detected_names, records)
@@ -1199,7 +1369,7 @@ def analyze_and_match_slide(
                 monthly_ig_url=monthly_slide.ig_url,
                 monthly_photo_url=monthly_slide.photo_url,
                 status="warning",
-                warning=WARNING_NOT_IN_EXCEL,
+                warning=_compose_warning(WARNING_NOT_IN_EXCEL),
             )
             for s in detected_students
         ]
@@ -1225,7 +1395,7 @@ def analyze_and_match_slide(
                 monthly_ig_url=monthly_slide.ig_url,
                 monthly_photo_url=monthly_slide.photo_url,
                 status="warning",
-                warning=WARNING_NOT_IN_EXCEL,
+                warning=_compose_warning(WARNING_NOT_IN_EXCEL),
             )
             for s in detected_students
         ]
@@ -1259,8 +1429,8 @@ def analyze_and_match_slide(
                     achievement=trusted_rec.achievement,
                     monthly_ig_url=monthly_slide.ig_url,
                     monthly_photo_url=monthly_slide.photo_url,
-                    status="ok",
-                    warning="",
+                    status="warning" if partial_warning else "ok",
+                    warning=_compose_warning(""),
                     source_excel_row=src_row,
                 )
             )
@@ -1276,7 +1446,7 @@ def analyze_and_match_slide(
                     monthly_ig_url=monthly_slide.ig_url,
                     monthly_photo_url=monthly_slide.photo_url,
                     status="warning",
-                    warning=WARNING_NOT_IN_EXCEL,
+                    warning=_compose_warning(WARNING_NOT_IN_EXCEL),
                     source_excel_row=None,
                 )
             )

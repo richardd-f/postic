@@ -774,6 +774,50 @@ code {
   min-width: 170px;
 }
 
+.warning-cell-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.btn-retry-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--err-border);
+  background: var(--surface);
+  color: var(--err);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.btn-retry-row:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: var(--err);
+}
+
+.btn-retry-row:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-retry-row svg.spin {
+  animation: postic-spin 0.8s linear infinite;
+}
+
+@keyframes postic-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
 .warning-detail {
   font-size: 11px;
   line-height: 1.3;

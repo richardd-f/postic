@@ -36,7 +36,9 @@ from email_engine import (
     validate_dataset,
 )
 from excel_generator import (
+    CarouselSlide,
     InstagramScrapeError,
+    analyze_and_match_slide,
     build_generated_excel_bytes,
     is_playwright_available,
     load_gemini_config,
@@ -125,6 +127,7 @@ def create_app(
     jobs: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
     gen_jobs: dict[str, dict[str, Any]] = {}
+    gen_job_contexts: dict[str, dict[str, Any]] = {}
     gen_jobs_lock = threading.Lock()
 
     def _get_config() -> SMTPConfig:
@@ -701,6 +704,13 @@ def create_app(
                 "diagnostics": [],
                 "trusted_count": len(trusted_records),
             }
+            gen_job_contexts[job_id] = {
+                "trusted_records": trusted_records,
+                "manual_slides_by_index": {
+                    idx: (data, mime)
+                    for idx, (_, data, mime) in enumerate(manual_slide_images, start=1)
+                },
+            }
 
         def _worker() -> None:
             def _on_progress(current: int, total: int, slide_url: str, slide_rows: list[dict[str, Any]]) -> None:
@@ -760,6 +770,65 @@ def create_app(
                     "summary": dict(job["summary"]),
                 }
             )
+
+    @app.post("/api/generate-excel/retry-row")
+    def api_gen_excel_retry_row():
+        data = request.get_json(silent=True) or {}
+        job_id = str(data.get("job_id", "") or "").strip()
+        with gen_jobs_lock:
+            ctx = gen_job_contexts.get(job_id)
+        if ctx is None:
+            return jsonify({"error": "Sesi generate tidak ditemukan. Jalankan Generate Excel ulang."}), 404
+
+        gcfg = load_gemini_config(resolved_env)
+        if not gcfg.is_configured:
+            return jsonify({"error": "GEMINI_API_KEY belum diisi di file .env."}), 400
+
+        raw_slide_idx = data.get("slide_index")
+        try:
+            slide_index = int(raw_slide_idx)
+        except (TypeError, ValueError):
+            slide_index = 0
+
+        winner_ig_url = str(data.get("winner_ig_url", "") or "").strip()
+        winner_photo_url = str(data.get("winner_photo_url", "") or "").strip()
+        monthly_ig_url = str(data.get("monthly_ig_url", "") or "").strip()
+        monthly_photo_url = str(data.get("monthly_photo_url", "") or "").strip()
+
+        manual_entry = ctx["manual_slides_by_index"].get(slide_index)
+        has_http_url = winner_photo_url.lower().startswith(("http://", "https://"))
+        if not has_http_url and manual_entry is None:
+            return jsonify({"error": "URL foto slide tidak tersedia untuk diulang."}), 400
+
+        slide = CarouselSlide(
+            index=slide_index,
+            ig_url=winner_ig_url,
+            photo_url=winner_photo_url,
+            image_bytes=manual_entry[0] if manual_entry else None,
+            mime_type=manual_entry[1] if manual_entry else "",
+        )
+        monthly_slide = CarouselSlide(
+            index=1,
+            ig_url=monthly_ig_url,
+            photo_url=monthly_photo_url,
+        )
+        generated_rows = analyze_and_match_slide(
+            slide,
+            monthly_slide,
+            ctx["trusted_records"],
+            gcfg,
+            image_downloader=slide_image_downloader,
+            gemini_caller=gemini_caller,
+        )
+        rows_out = [r.to_dict() for r in generated_rows]
+        if rows_out and all(r["status"] == "failed" for r in rows_out):
+            agg_status = "failed"
+        elif any(r["status"] in ("warning", "failed") for r in rows_out):
+            agg_status = "warning"
+        else:
+            agg_status = "ok"
+
+        return jsonify({"rows": rows_out, "status": agg_status})
 
     @app.post("/api/generate-excel/export")
     def api_gen_excel_export():

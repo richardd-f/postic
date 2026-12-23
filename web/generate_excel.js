@@ -4,6 +4,8 @@
   const state = {
     geminiConfigured: false,
     trustedFile: null,
+    jobId: "",
+    retryingRows: new Set(),
     monthlyIgUrl: "",
     monthlyPhotoUrl: "",
     rows: [],
@@ -150,6 +152,12 @@
           ? `<span class="warning-detail">${escapeHtml(warnText)}</span>`
           : `<span class="empty-hint">Cocok dgn Excel${row.source_excel_row ? ` (baris ${row.source_excel_row})` : ""}</span>`;
 
+        const isRetrying = state.retryingRows.has(row);
+        const canRetry = isFail && Boolean(state.jobId) && (hasHttpPhoto || Boolean(row.slide_index));
+        const retryBtnHtml = canRetry
+          ? `<button type="button" class="btn-retry-row" data-idx="${idx}" ${isRetrying || Boolean(state.pollTimer) ? "disabled" : ""} title="Ulangi proses AI untuk slide ini"><svg class="${isRetrying ? "spin" : ""}" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>${isRetrying ? "Retrying..." : "Retry"}</button>`
+          : "";
+
         return `
           <tr class="${rowClass}" data-idx="${idx}">
             <td class="col-num">${idx + 1}</td>
@@ -169,7 +177,10 @@
             </td>
             <td>
               <div class="warning-cell-box">
-                ${badgeHtml}
+                <div class="warning-cell-top">
+                  ${badgeHtml}
+                  ${retryBtnHtml}
+                </div>
                 ${warnDetailHtml}
               </div>
             </td>
@@ -195,6 +206,49 @@
         renderTable();
       });
     });
+
+    els.genTbody.querySelectorAll(".btn-retry-row").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.idx);
+        retryRow(state.rows[idx]);
+      });
+    });
+  }
+
+  async function retryRow(row) {
+    if (!row || !state.jobId || state.retryingRows.has(row)) return;
+    state.retryingRows.add(row);
+    renderTable();
+
+    const slideLabel = row.slide_index ? `#${row.slide_index}` : "tersebut";
+    try {
+      const data = await apiFetch("/api/generate-excel/retry-row", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_id: state.jobId,
+          slide_index: row.slide_index,
+          winner_ig_url: row.WINNER_IG_URL,
+          winner_photo_url: row.WINNER_PHOTO_URL,
+          monthly_ig_url: row.MONTHLY_IG_URL || state.monthlyIgUrl,
+          monthly_photo_url: row.MONTHLY_PHOTO_URL || state.monthlyPhotoUrl,
+        }),
+      });
+      const currentIdx = state.rows.indexOf(row);
+      if (currentIdx !== -1 && Array.isArray(data.rows) && data.rows.length) {
+        state.rows.splice(currentIdx, 1, ...data.rows);
+      }
+      if (data.status === "failed") {
+        showToast(`Retry slide ${slideLabel} masih gagal.`);
+      } else {
+        showToast(`Slide ${slideLabel} berhasil diproses ulang (${data.rows.length} baris).`);
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.retryingRows.delete(row);
+      renderTable();
+    }
   }
 
   function setTrustedFile(file) {
@@ -252,6 +306,8 @@
     els.genProgressCounts.textContent = "0 / 0";
     els.genProgressBar.style.width = "0%";
     els.genProgressSub.textContent = "";
+    state.jobId = "";
+    state.retryingRows.clear();
     state.rows = [];
     renderTable();
 
@@ -260,6 +316,7 @@
         method: "POST",
         body: formData,
       });
+      state.jobId = data.job_id;
       els.genProgressSub.textContent = `Excel sumber terbaca (${data.trusted_count} baris). Memproses slide dengan Gemini...`;
       pollJob(data.job_id);
     } catch (err) {
@@ -274,6 +331,10 @@
     state.pollTimer = setInterval(async () => {
       try {
         const job = await apiFetch(`/api/generate-excel/${jobId}`);
+        if (job.status === "done" || job.status === "error") {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
         state.monthlyIgUrl = job.monthly_ig_url || "";
         state.monthlyPhotoUrl = job.monthly_photo_url || "";
         state.rows = job.rows || [];
@@ -292,15 +353,11 @@
             els.genProgressSub.textContent = `Terakhir selesai: ${job.current_slide_url}`;
           }
         } else if (job.status === "done") {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
           els.startGenBtn.disabled = false;
           els.genProgressLabel.textContent = "Selesai";
           els.genProgressSub.textContent = `${job.summary.slides_count} slide ditemukan · ${job.summary.ok} cocok · ${job.summary.warning} warning · ${job.summary.failed} gagal.`;
           showToast("Generate Excel selesai.");
         } else if (job.status === "error") {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
           els.startGenBtn.disabled = false;
           els.genProgressLabel.textContent = "Gagal";
           showFormError(
@@ -312,6 +369,7 @@
         clearInterval(state.pollTimer);
         state.pollTimer = null;
         els.startGenBtn.disabled = false;
+        renderTable();
         showFormError(`Koneksi terputus: ${err.message}`);
       }
     }, 900);

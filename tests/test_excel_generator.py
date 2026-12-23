@@ -17,10 +17,13 @@ from openpyxl.comments import Comment
 from app import create_app
 from excel_generator import (
     OUTPUT_COLUMNS,
+    WARNING_NOT_IN_EXCEL,
     CarouselSlide,
     GeminiConfig,
     InstagramScrapeError,
+    _extract_urls_from_json_obj,
     _sort_dom_carousel_slides,
+    analyze_and_match_slide,
     build_generated_excel_bytes,
     concat_achievement,
     extract_instagram_carousel,
@@ -413,6 +416,7 @@ def test_scrape_diagnostics_and_escaped_context_json():
         extract_instagram_carousel(
             "https://www.instagram.com/p/FailCode/?img_index=1",
             http_get=fake_fail_get,
+            playwright_fetcher=lambda sc: [],
         )
     joined = "\n".join(exc_info.value.diagnostics)
     assert "api/web_info" in joined
@@ -489,3 +493,310 @@ def test_sort_dom_carousel_slides():
         "https://cdn.example.com/slide3.jpg",
         "https://cdn.example.com/slide4.jpg",
     ]
+
+
+def test_extract_urls_from_json_obj_filters_by_shortcode():
+    payload = {
+        "data": {
+            "related_posts": [
+                {
+                    "code": "OTHER",
+                    "carousel_media": [
+                        {"image_versions2": {"candidates": [{"url": "https://cdn.example.com/other1.jpg", "width": 1080, "height": 1350}]}},
+                        {"image_versions2": {"candidates": [{"url": "https://cdn.example.com/other2.jpg", "width": 1080, "height": 1350}]}},
+                    ],
+                }
+            ],
+            "target": {
+                "code": "TARGET",
+                "edge_sidecar_to_children": {
+                    "edges": [
+                        {"node": {"display_url": "https://cdn.example.com/target1.jpg"}},
+                        {"node": {"display_url": "https://cdn.example.com/target2.jpg"}},
+                        {"node": {"display_url": "https://cdn.example.com/target3.jpg"}},
+                    ]
+                },
+            },
+        }
+    }
+    assert _extract_urls_from_json_obj(payload, shortcode="TARGET") == [
+        "https://cdn.example.com/target1.jpg",
+        "https://cdn.example.com/target2.jpg",
+        "https://cdn.example.com/target3.jpg",
+    ]
+    assert _extract_urls_from_json_obj(payload, shortcode="MISSING") == []
+
+
+def test_flask_generate_excel_retry_row(tmp_path: Path):
+    (tmp_path / "template.html").write_text("<p>{{WINNER_NAME}}</p>", encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text("GEMINI_API_KEY=test-gemini-key-123\n", encoding="utf-8")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Prestasi UCS"
+    ws.append(["Prestasi", "Nama Acara", "Nama Mahasiswa"])
+    ws.append(["Juara 1", "Retry Cup 2026", "Nama Lengkap: Andi Wijaya\nProdi: Informatika\nTahun Angkatan: 2024"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+
+    def fake_extractor(url, manual_slide_urls=None, manual_slide_images=None):
+        return [
+            CarouselSlide(1, "https://www.instagram.com/p/RTY/?img_index=1", "https://cdn.example.com/cover.jpg"),
+            CarouselSlide(2, "https://www.instagram.com/p/RTY/?img_index=2", "https://cdn.example.com/s2.jpg"),
+            CarouselSlide(3, "https://www.instagram.com/p/RTY/?img_index=3", "https://cdn.example.com/s3.jpg"),
+        ]
+
+    phase = {"retry": False}
+    call_idx = {"n": 0}
+
+    def fake_gemini(cfg, parts):
+        call_idx["n"] += 1
+        if not phase["retry"]:
+            # Slide 2 succeeds (2 calls); Slide 3 fails on vision call
+            if call_idx["n"] == 1:
+                return {
+                    "detection_ok": True,
+                    "failure_reason": "",
+                    "achievement_title": "Juara 1 Retry Cup 2026",
+                    "students": [{"name": "Andi Wijaya", "program_raw": "IMT", "year_raw": "2024"}],
+                }
+            if call_idx["n"] == 2:
+                return {
+                    "results": [
+                        {
+                            "detected_name": "Andi Wijaya",
+                            "matched": True,
+                            "source_row": 2,
+                            "winner_name": "Andi Wijaya",
+                            "prodi_raw": "Informatika",
+                            "year_raw": "2024",
+                        }
+                    ]
+                }
+            raise RuntimeError("Rate limit sementara")
+
+        # Retry phase for Slide 3: returns 2 students (1 matched, 1 unmatched)
+        if call_idx["n"] == 1:
+            return {
+                "detection_ok": True,
+                "failure_reason": "",
+                "achievement_title": "Juara 1 Retry Cup 2026",
+                "students": [
+                    {"name": "Andi Wijaya", "program_raw": "IMT", "year_raw": "2024"},
+                    {"name": "Tamu Baru", "program_raw": "PSY", "year_raw": "2025"},
+                ],
+            }
+        return {
+            "results": [
+                {
+                    "detected_name": "Andi Wijaya",
+                    "matched": True,
+                    "source_row": 2,
+                    "winner_name": "Andi Wijaya",
+                    "prodi_raw": "Informatika",
+                    "year_raw": "2024",
+                },
+                {
+                    "detected_name": "Tamu Baru",
+                    "matched": False,
+                    "source_row": None,
+                    "winner_name": "Tamu Baru",
+                    "prodi_raw": "PSY",
+                    "year_raw": "2025",
+                },
+            ]
+        }
+
+    app = create_app(
+        base_dir=tmp_path,
+        env_path=env_file,
+        log_path=tmp_path / "send_log.csv",
+        prefs_path=tmp_path / "user_preferences.json",
+        state_dir=tmp_path / ".postic_state",
+        carousel_extractor=fake_extractor,
+        slide_image_downloader=lambda u: (b"\xff\xd8\xff\xe0img", "image/jpeg"),
+        gemini_caller=fake_gemini,
+    )
+    client = app.test_client()
+
+    start_res = client.post(
+        "/api/generate-excel/start",
+        data={
+            "monthly_ig_url": "https://www.instagram.com/p/RTY/?img_index=1",
+            "trusted_excel": (buf, "trusted.xlsx"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert start_res.status_code == 202
+    job_id = start_res.get_json()["job_id"]
+
+    job = None
+    for _ in range(50):
+        job = client.get(f"/api/generate-excel/{job_id}").get_json()
+        if job["status"] in {"done", "error"}:
+            break
+        time.sleep(0.05)
+
+    assert job is not None and job["status"] == "done"
+    assert job["summary"]["ok"] == 1
+    assert job["summary"]["failed"] == 1
+
+    failed_row = next(r for r in job["rows"] if r["status"] == "failed")
+    phase["retry"] = True
+    call_idx["n"] = 0
+
+    retry_res = client.post(
+        "/api/generate-excel/retry-row",
+        json={
+            "job_id": job_id,
+            "slide_index": failed_row["slide_index"],
+            "winner_ig_url": failed_row["WINNER_IG_URL"],
+            "winner_photo_url": failed_row["WINNER_PHOTO_URL"],
+            "monthly_ig_url": failed_row["MONTHLY_IG_URL"],
+            "monthly_photo_url": failed_row["MONTHLY_PHOTO_URL"],
+        },
+    )
+    assert retry_res.status_code == 200
+    payload = retry_res.get_json()
+    assert payload["status"] == "warning"
+    assert len(payload["rows"]) == 2
+    assert payload["rows"][0]["status"] == "ok"
+    assert payload["rows"][0]["STUDENT_PROGRAM"] == "IMT - 2024"
+    assert payload["rows"][1]["status"] == "warning"
+
+    missing_res = client.post(
+        "/api/generate-excel/retry-row",
+        json={
+            "job_id": "nonexistent",
+            "slide_index": 3,
+            "winner_photo_url": "https://cdn.example.com/s3.jpg",
+        },
+    )
+    assert missing_res.status_code == 404
+
+
+def test_partial_names_produces_orange_warning_not_failed(tmp_path: Path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Prestasi UCS"
+    ws.append(["Prestasi", "Nama Acara", "Nama Mahasiswa"])
+    ws.append([
+        "Juara 1",
+        "Partial Cup 2026",
+        "Nama Lengkap: Steven Sirait\nProdi: IMT\nTahun Angkatan: 2024\n"
+        "Nama Lengkap: Daveniel Jesson Djiwandana\nProdi: COM\nTahun Angkatan: 2024",
+    ])
+    src_path = tmp_path / "src.xlsx"
+    wb.save(src_path)
+    records = load_trusted_source_excel(src_path)
+
+    monthly_slide = CarouselSlide(1, "https://www.instagram.com/p/PRT/?img_index=1", "https://cdn.example.com/cover.jpg")
+    slide = CarouselSlide(2, "https://www.instagram.com/p/PRT/?img_index=2", "https://cdn.example.com/s2.jpg")
+    cfg = GeminiConfig(api_key="real-looking-test-key", model="gemini-2.5-flash")
+
+    # Case A: detection_ok=True with partial_warning and 3 students (2 matched, 1 unmatched)
+    note_a = "Foto menampilkan 5 orang, hanya 3 nama tercantum di poster"
+    seq_a = {"n": 0}
+
+    def fake_gemini_a(c, parts):
+        seq_a["n"] += 1
+        if seq_a["n"] == 1:
+            return {
+                "detection_ok": True,
+                "failure_reason": "",
+                "partial_warning": note_a,
+                "achievement_title": "Juara 1 Partial Cup",
+                "students": [
+                    {"name": "Steven Sirait", "program_raw": "IMT", "year_raw": "2024"},
+                    {"name": "Daveniel Jesson Djiwandana", "program_raw": "COM", "year_raw": "2024"},
+                    {"name": "Reynaldo Dendy", "program_raw": "PSY", "year_raw": "2025"},
+                ],
+            }
+        return {
+            "results": [
+                {
+                    "detected_name": "Steven Sirait",
+                    "matched": True,
+                    "source_row": 2,
+                    "winner_name": "Steven Sirait",
+                    "prodi_raw": "IMT",
+                    "year_raw": "2024",
+                },
+                {
+                    "detected_name": "Daveniel Jesson Djiwandana",
+                    "matched": True,
+                    "source_row": 2,
+                    "winner_name": "Daveniel Jesson Djiwandana",
+                    "prodi_raw": "COM",
+                    "year_raw": "2024",
+                },
+                {
+                    "detected_name": "Reynaldo Dendy",
+                    "matched": False,
+                    "source_row": None,
+                    "winner_name": "Reynaldo Dendy",
+                    "prodi_raw": "PSY",
+                    "year_raw": "2025",
+                },
+            ]
+        }
+
+    rows_a = analyze_and_match_slide(
+        slide,
+        monthly_slide,
+        records,
+        cfg,
+        image_downloader=lambda u: (b"\xff\xd8\xff\xe0img", "image/jpeg"),
+        gemini_caller=fake_gemini_a,
+    )
+    assert len(rows_a) == 3
+    assert all(r.status == "warning" for r in rows_a)
+    assert rows_a[0].achievement == "Juara 1 Partial Cup 2026"
+    assert rows_a[0].warning == f"WARNING: {note_a}"
+    assert rows_a[1].achievement == "Juara 1 Partial Cup 2026"
+    assert rows_a[1].warning == f"WARNING: {note_a}"
+    assert rows_a[2].warning == f"{WARNING_NOT_IN_EXCEL}; {note_a}"
+
+    # Case B: defensive fallback when Gemini sets detection_ok=False but still returns title + students
+    reason_b = "Poster menampilkan 5 orang, tetapi hanya 3 nama mahasiswa yang tertera."
+    seq_b = {"n": 0}
+
+    def fake_gemini_b(c, parts):
+        seq_b["n"] += 1
+        if seq_b["n"] == 1:
+            return {
+                "detection_ok": False,
+                "failure_reason": reason_b,
+                "partial_warning": "",
+                "achievement_title": "Juara 1 Partial Cup 2026",
+                "students": [
+                    {"name": "Steven Sirait", "program_raw": "IMT", "year_raw": "2024"},
+                ],
+            }
+        return {
+            "results": [
+                {
+                    "detected_name": "Steven Sirait",
+                    "matched": True,
+                    "source_row": 2,
+                    "winner_name": "Steven Sirait",
+                    "prodi_raw": "IMT",
+                    "year_raw": "2024",
+                }
+            ]
+        }
+
+    rows_b = analyze_and_match_slide(
+        slide,
+        monthly_slide,
+        records,
+        cfg,
+        image_downloader=lambda u: (b"\xff\xd8\xff\xe0img", "image/jpeg"),
+        gemini_caller=fake_gemini_b,
+    )
+    assert len(rows_b) == 1
+    assert rows_b[0].status == "warning"
+    assert rows_b[0].winner_name == "Steven Sirait"
+    assert rows_b[0].warning == f"WARNING: {reason_b}"
