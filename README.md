@@ -62,3 +62,13 @@ Your settings (selected template, subject, image modes, preview view, and last `
 ### Adding New Variables
 
 Add any `{{NEW_VARIABLE}}` placeholder to your HTML template (or subject line) and add a column with the same name in Excel. Postic picks it up automatically with no code changes needed.
+
+## Generating Recipient Excel (`/generateExcel`)
+
+1. Add your `GEMINI_API_KEY` from Google AI Studio to `.env` (optional `GEMINI_MODEL`, default `gemini-2.5-flash`).
+2. Open **Generate Excel** from the top navigation bar (or visit `http://127.0.0.1:5000/generateExcel`).
+3. Enter the `monthly_ig_url` (`img_index=1` is the monthly cover, `img_index=2..N` are the winner slides) and upload your trusted source Excel (`Prestasi UCS`).
+4. Click **Generate Excel**. Postic extracts the carousel slides, reads each poster with Gemini Vision, matches students and achievements against your trusted Excel, normalizes `STUDENT_PROGRAM` as `{PRODI} - {YYYY}`, and flags issues in the rightmost `WARNING` column (**green** `OK`, **orange** `WARNING`, **red** `FAILED`).
+5. Review or edit rows inline, then click **Download Excel (.xlsx)** or **Buka di Postic**.
+
+*Tip:* If Instagram temporarily rate-limits scraping, expand **Fallback Manual** to paste slide image URLs or upload the slide images directly.

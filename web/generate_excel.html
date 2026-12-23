@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Postic — Generate Excel</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect width="28" height="28" rx="6" fill="#29408c"/>
+            <path d="M6.5 9.5L14 15L21.5 9.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="6.5" y="9" width="15" height="10.5" rx="1.8" stroke="#ffffff" stroke-width="1.6"/>
+          </svg>
+          <div class="brand-text">
+            <span class="brand-name">Postic</span>
+            <span class="brand-sub">Generate Recipient Excel</span>
+          </div>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <nav class="page-nav" aria-label="Navigasi halaman">
+          <a href="/" class="page-nav-link">Email Sender</a>
+          <a href="/generateExcel" class="page-nav-link active">Generate Excel</a>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <span id="geminiStatusPill" class="status-pill status-neutral" title="Status GEMINI_API_KEY di .env">
+          <span class="status-dot"></span>
+          <span id="geminiStatusText">Memeriksa Gemini...</span>
+        </span>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="gen-workspace">
+      <!-- Left Panel: Inputs & Progress -->
+      <section class="panel panel-left">
+        <div class="panel-scroll">
+          <form id="genForm" class="section-block" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="section-header" style="margin-bottom:0;">
+              <h2 class="section-title">Input Instagram &amp; Excel Sumber</h2>
+            </div>
+
+            <div class="field-group" style="margin-bottom:0;">
+              <label for="monthlyIgUrlInput" class="field-label">Monthly IG URL (<code>img_index=1</code>)</label>
+              <input id="monthlyIgUrlInput" type="url" class="text-input" placeholder="https://www.instagram.com/p/SHORTCODE/?img_index=1" required>
+              <p class="field-hint">Slide <code>img_index=1</code> dipakai sebagai <code>MONTHLY_IG_URL</code> / <code>MONTHLY_PHOTO_URL</code>. Slide 2..N menjadi slide pemenang.</p>
+            </div>
+
+            <div class="field-group" style="margin-bottom:0;">
+              <span class="field-label">Excel Sumber Terpercaya (<code>Prestasi UCS</code>)</span>
+              <div id="trustedDropzone" class="dropzone" tabindex="0" role="button" aria-label="Unggah Excel sumber terpercaya">
+                <input id="trustedExcelInput" type="file" accept=".xlsx" hidden>
+                <svg class="dropzone-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <path d="M12 18v-6"/>
+                  <path d="m9 15 3-3 3 3"/>
+                </svg>
+                <div class="dropzone-copy">
+                  <p id="trustedDropTitle" class="dropzone-title">Seret file <strong>.xlsx</strong> sumber ke sini</p>
+                  <p class="dropzone-sub">Harus memiliki kolom Prestasi, Nama Acara, dan Nama Mahasiswa.</p>
+                </div>
+              </div>
+            </div>
+
+            <details class="details-box">
+              <summary>Fallback Manual (jika Instagram membatasi scraping)</summary>
+              <div class="details-content">
+                <div class="field-group" style="margin-bottom:0;">
+                  <label for="manualUrlsTextarea" class="field-label">Tempel URL gambar slide (1 URL per baris: baris 1 = cover, baris 2..N = pemenang)</label>
+                  <textarea id="manualUrlsTextarea" class="textarea-input" rows="4" placeholder="https://scontent-.../slide1.jpg&#10;https://scontent-.../slide2.jpg"></textarea>
+                </div>
+                <div class="field-group" style="margin-bottom:0;">
+                  <label for="manualImagesInput" class="field-label">Atau upload gambar slide secara berurutan (1 = cover, 2..N = pemenang)</label>
+                  <input id="manualImagesInput" type="file" accept="image/*" multiple class="file-input-plain">
+                </div>
+              </div>
+            </details>
+
+            <div id="genFormError" class="alert alert-error" hidden></div>
+
+            <button id="startGenBtn" type="submit" class="btn btn-primary" style="width:100%;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              Generate Excel
+            </button>
+          </form>
+
+          <!-- Progress & Monthly Cover -->
+          <div id="progressSection" class="section-block" hidden>
+            <div class="gen-status-card">
+              <div class="progress-head">
+                <span id="genProgressLabel" class="progress-label">Memulai...</span>
+                <span id="genProgressCounts" class="progress-counts">0 / 0</span>
+              </div>
+              <div class="progress-track">
+                <div id="genProgressBar" class="progress-fill" style="width:0%"></div>
+              </div>
+              <p id="genProgressSub" class="field-hint"></p>
+            </div>
+          </div>
+
+          <div id="monthlyCoverSection" class="section-block" hidden>
+            <div class="section-header">
+              <h2 class="section-title">Monthly Cover (Slide 1)</h2>
+            </div>
+            <div class="monthly-cover-card">
+              <img id="monthlyCoverThumb" class="monthly-cover-thumb" alt="Monthly cover" hidden>
+              <div id="monthlyCoverPlaceholder" class="slide-thumb-placeholder" hidden>IMG 1</div>
+              <div class="monthly-cover-meta">
+                <span class="monthly-cover-title">MONTHLY_IG_URL</span>
+                <a id="monthlyCoverLink" href="#" target="_blank" rel="noopener noreferrer" class="monthly-cover-url">—</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block" style="border-bottom:none;">
+            <h2 class="section-title" style="margin-bottom:6px;">Legenda Kolom WARNING</h2>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div class="alert alert-ok" style="padding:6px 8px;"><strong>OK (Hijau):</strong> Mahasiswa &amp; judul prestasi cocok dengan Excel sumber.</div>
+              <div class="alert" style="padding:6px 8px;background:#ffedd5;border-color:#fdba74;color:#9a3412;"><strong>WARNING (Oranye):</strong> Mahasiswa terdeteksi di gambar tetapi tidak ditemukan di Excel sumber.</div>
+              <div class="alert alert-error" style="padding:6px 8px;"><strong>FAILED (Merah):</strong> Gagal mendeteksi nama mahasiswa / judul prestasi di gambar, atau gagal mengunduh slide.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Panel: Editable Output Table -->
+      <section class="gen-results-panel">
+        <div class="gen-toolbar">
+          <div class="gen-summary-pills">
+            <span id="sumTotalPill" class="status-pill status-neutral">0 baris</span>
+            <span id="sumOkPill" class="status-pill status-ok">0 Matched</span>
+            <span id="sumWarnPill" class="status-pill status-orange">0 Warning</span>
+            <span id="sumFailPill" class="status-pill status-err">0 Failed</span>
+            <div class="segmented-compact" style="margin-left:6px;" role="group" aria-label="Filter baris">
+              <button id="filterAllBtn" type="button" class="segmented-btn active">Semua</button>
+              <button id="filterIssuesBtn" type="button" class="segmented-btn">Perlu Dicek</button>
+            </div>
+          </div>
+
+          <div class="gen-actions">
+            <button id="addRowBtn" type="button" class="btn btn-secondary btn-sm">+ Tambah Baris</button>
+            <button id="downloadGeneratedBtn" type="button" class="btn btn-secondary btn-sm" disabled>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Download Excel (.xlsx)
+            </button>
+            <button id="sendToPosticBtn" type="button" class="btn btn-primary btn-sm" disabled>Buka di Postic →</button>
+          </div>
+        </div>
+
+        <div class="gen-table-wrap">
+          <table class="data-table gen-table">
+            <thead>
+              <tr>
+                <th class="col-num">#</th>
+                <th>Slide</th>
+                <th>WINNER_NAME</th>
+                <th>STUDENT_PROGRAM</th>
+                <th>ACHIEVEMENT</th>
+                <th style="width:42px;"></th>
+                <th>WARNING</th>
+              </tr>
+            </thead>
+            <tbody id="genTbody">
+              <tr>
+                <td colspan="7" class="empty-cell">Masukkan <code>Monthly IG URL</code> dan unggah Excel sumber terpercaya, lalu klik <strong>Generate Excel</strong>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="field-hint">Kolom <code>email</code> dan <code>PARENT_NAME</code> sengaja dikosongkan pada file Excel hasil export agar dapat diisi terpisah sebelum pengiriman.</p>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/static/generate_excel.js"></script>
+</body>
+</html>

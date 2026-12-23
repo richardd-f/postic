@@ -29,7 +29,7 @@ set "PYTHON_CMD=py -3"
 goto check_deps
 
 :check_deps
-%PYTHON_CMD% -c "import openpyxl, flask, dotenv" >nul 2>&1
+%PYTHON_CMD% -c "import openpyxl, flask, dotenv, requests, playwright" >nul 2>&1
 if not errorlevel 1 goto run_app
 
 echo [INFO] Memasang library yang dibutuhkan dari requirements.txt...

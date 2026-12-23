@@ -35,6 +35,15 @@ from email_engine import (
     send_emails_batch,
     validate_dataset,
 )
+from excel_generator import (
+    InstagramScrapeError,
+    build_generated_excel_bytes,
+    is_playwright_available,
+    load_gemini_config,
+    load_trusted_source_excel,
+    parse_instagram_shortcode,
+    run_generate_excel_pipeline,
+)
 
 
 def _serialize_template(info: TemplateInfo) -> dict[str, Any]:
@@ -97,6 +106,9 @@ def create_app(
     image_fetcher: Any = None,
     prefs_path: Path | None = None,
     state_dir: Path | None = None,
+    carousel_extractor: Any = None,
+    gemini_caller: Any = None,
+    slide_image_downloader: Any = None,
 ) -> Flask:
     """Create and configure the Flask application for local use."""
     root = (base_dir or Path(__file__).resolve().parent).resolve()
@@ -112,6 +124,8 @@ def create_app(
 
     jobs: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
+    gen_jobs: dict[str, dict[str, Any]] = {}
+    gen_jobs_lock = threading.Lock()
 
     def _get_config() -> SMTPConfig:
         return load_smtp_config(resolved_env)
@@ -119,6 +133,10 @@ def create_app(
     @app.get("/")
     def index():
         return send_from_directory(web_dir, "index.html")
+
+    @app.get("/generateExcel")
+    def generate_excel_page():
+        return send_from_directory(web_dir, "generate_excel.html")
 
     @app.get("/static/<path:filename>")
     def static_files(filename: str):
@@ -601,6 +619,181 @@ def create_app(
     def api_logs():
         limit = request.args.get("limit", 200, type=int)
         return jsonify({"logs": read_send_log(resolved_log, limit=max(1, min(limit, 1000)))})
+
+    # --- /generateExcel endpoints ---
+
+    @app.get("/api/generate-excel/config")
+    def api_gen_excel_config():
+        gcfg = load_gemini_config(resolved_env)
+        return jsonify(
+            {
+                "gemini_configured": gcfg.is_configured,
+                "gemini_model": gcfg.model,
+                "playwright_available": is_playwright_available(),
+            }
+        )
+
+    @app.post("/api/generate-excel/start")
+    def api_gen_excel_start():
+        monthly_ig_url = request.form.get("monthly_ig_url", "").strip()
+        if not monthly_ig_url:
+            return jsonify({"error": "Monthly IG URL wajib diisi."}), 400
+        try:
+            parse_instagram_shortcode(monthly_ig_url)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        gcfg = load_gemini_config(resolved_env)
+        if not gcfg.is_configured:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "GEMINI_API_KEY belum diisi di file .env. "
+                            "Tambahkan API key dari Google AI Studio terlebih dahulu."
+                        )
+                    }
+                ),
+                400,
+            )
+
+        trusted_file = request.files.get("trusted_excel")
+        if not trusted_file or not trusted_file.filename:
+            return jsonify({"error": "File Excel sumber terpercaya (.xlsx) wajib diunggah."}), 400
+        if not trusted_file.filename.lower().endswith(".xlsx"):
+            return jsonify({"error": "Format Excel sumber harus .xlsx."}), 400
+
+        try:
+            trusted_records = load_trusted_source_excel(io.BytesIO(trusted_file.read()))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"error": f"Gagal membaca Excel sumber: {exc}"}), 400
+
+        if not trusted_records:
+            return jsonify({"error": "Tidak ada baris data yang valid di Excel sumber."}), 400
+
+        raw_manual_urls = request.form.get("manual_slide_urls", "")
+        manual_slide_urls = [line.strip() for line in raw_manual_urls.splitlines() if line.strip()] or None
+
+        manual_files = request.files.getlist("manual_slide_images")
+        manual_slide_images: list[tuple[str, bytes, str]] = []
+        for mf in manual_files:
+            if mf and mf.filename:
+                manual_slide_images.append(
+                    (mf.filename, mf.read(), mf.mimetype or "image/jpeg")
+                )
+
+        job_id = uuid.uuid4().hex[:12]
+        with gen_jobs_lock:
+            gen_jobs[job_id] = {
+                "job_id": job_id,
+                "status": "running",
+                "completed_slides": 0,
+                "total_slides": 0,
+                "current_slide_url": "",
+                "monthly_ig_url": monthly_ig_url,
+                "monthly_photo_url": "",
+                "slides": [],
+                "rows": [],
+                "summary": {"total": 0, "ok": 0, "warning": 0, "failed": 0, "slides_count": 0},
+                "error": "",
+                "diagnostics": [],
+                "trusted_count": len(trusted_records),
+            }
+
+        def _worker() -> None:
+            def _on_progress(current: int, total: int, slide_url: str, slide_rows: list[dict[str, Any]]) -> None:
+                with gen_jobs_lock:
+                    job = gen_jobs[job_id]
+                    job["completed_slides"] = current
+                    job["total_slides"] = total
+                    job["current_slide_url"] = slide_url
+                    job["rows"].extend(slide_rows)
+                    job["summary"]["total"] = len(job["rows"])
+                    job["summary"]["ok"] = sum(1 for r in job["rows"] if r["status"] == "ok")
+                    job["summary"]["warning"] = sum(1 for r in job["rows"] if r["status"] == "warning")
+                    job["summary"]["failed"] = sum(1 for r in job["rows"] if r["status"] == "failed")
+
+            try:
+                result = run_generate_excel_pipeline(
+                    monthly_ig_url=monthly_ig_url,
+                    trusted_records=trusted_records,
+                    gemini_config=gcfg,
+                    manual_slide_urls=manual_slide_urls,
+                    manual_slide_images=manual_slide_images or None,
+                    on_progress=_on_progress,
+                    carousel_extractor=carousel_extractor,
+                    image_downloader=slide_image_downloader,
+                    gemini_caller=gemini_caller,
+                )
+                with gen_jobs_lock:
+                    job = gen_jobs[job_id]
+                    job["status"] = "done"
+                    job["monthly_ig_url"] = result["monthly_ig_url"]
+                    job["monthly_photo_url"] = result["monthly_photo_url"]
+                    job["slides"] = result["slides"]
+                    job["rows"] = result["rows"]
+                    job["summary"] = result["summary"]
+            except Exception as exc:
+                with gen_jobs_lock:
+                    gen_jobs[job_id]["status"] = "error"
+                    gen_jobs[job_id]["error"] = str(exc)
+                    if isinstance(exc, InstagramScrapeError):
+                        gen_jobs[job_id]["diagnostics"] = list(exc.diagnostics)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return jsonify({"job_id": job_id, "trusted_count": len(trusted_records)}), 202
+
+    @app.get("/api/generate-excel/<job_id>")
+    def api_gen_excel_status(job_id: str):
+        with gen_jobs_lock:
+            job = gen_jobs.get(job_id)
+            if job is None:
+                return jsonify({"error": "Job tidak ditemukan."}), 404
+            return jsonify(
+                {
+                    **job,
+                    "rows": list(job["rows"]),
+                    "slides": list(job["slides"]),
+                    "diagnostics": list(job["diagnostics"]),
+                    "summary": dict(job["summary"]),
+                }
+            )
+
+    @app.post("/api/generate-excel/export")
+    def api_gen_excel_export():
+        data = request.get_json(silent=True) or {}
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return jsonify({"error": "Data baris tidak valid."}), 400
+        xlsx_bytes = build_generated_excel_bytes(rows)
+        return Response(
+            xlsx_bytes,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="generated_recipients.xlsx"'},
+        )
+
+    @app.post("/api/generate-excel/send-to-postic")
+    def api_gen_excel_send_to_postic():
+        data = request.get_json(silent=True) or {}
+        rows = data.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return jsonify({"error": "Tidak ada baris data untuk dikirim ke Postic."}), 400
+        filename = str(data.get("filename") or "generated_recipients.xlsx").strip()
+        if not filename.lower().endswith(".xlsx"):
+            filename = f"{filename}.xlsx"
+        xlsx_bytes = build_generated_excel_bytes(rows)
+        resolved_state.mkdir(parents=True, exist_ok=True)
+        last_upload_path.write_bytes(xlsx_bytes)
+        save_user_preferences(
+            resolved_prefs,
+            {
+                "last_excel_filename": filename,
+                "last_excel_source": "upload",
+            },
+        )
+        return jsonify({"ok": True, "filename": filename})
 
     return app
 
